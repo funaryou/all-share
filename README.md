@@ -55,7 +55,9 @@
    curl -s -o /dev/null -w 'HTTP_STATUS:%{http_code}\n' http://127.0.0.1:3000/
    ```
 
-   実測時の出力例は次のとおりです。`created_at` と `updated_at` の時刻は実行時に変わります。
+   `/api/users`、`/api/shares`、`/api/files` は T04 で撤去済みのため `404` が期待値です（DB のサンプル行自体は残ります）。
+
+   実測時の出力例は次のとおりです。
 
    ```text
    $ curl -s -w '\nHTTP_STATUS:%{http_code}\n' http://127.0.0.1:8787/
@@ -63,16 +65,8 @@
    HTTP_STATUS:200
 
    $ curl -s -w '\nHTTP_STATUS:%{http_code}\n' http://127.0.0.1:8787/api/users
-   [{"id":1,"name":"Alice","email":"alice@example.com","created_at":"2026-12-11 02:50:43","updated_at":"2026-12-11 02:50:43"},{"id":2,"name":"Bob","email":"bob@example.com","created_at":"2026-12-11 02:50:43","updated_at":"2026-12-11 02:50:43"}]
-   HTTP_STATUS:200
-
-   $ curl -s -w '\nHTTP_STATUS:%{http_code}\n' http://127.0.0.1:8787/api/shares
-   [{"id":1,"user_id":1,"title":"Hello World","content":"初めての共有です！","created_at":"2026-12-11 02:50:43","updated_at":"2026-12-11 02:50:43","user_name":"Alice"},{"id":2,"user_id":2,"title":"リンク集","content":"便利なリンクをまとめました","created_at":"2026-12-11 02:50:43","updated_at":"2026-12-11 02:50:43","user_name":"Bob"}]
-   HTTP_STATUS:200
-
-   $ curl -s -w '\nHTTP_STATUS:%{http_code}\n' http://127.0.0.1:8787/api/files
-   []
-   HTTP_STATUS:200
+   {"error":{"code":"NOT_FOUND","message":"Not found"}}
+   HTTP_STATUS:404
 
    $ curl -s -o /dev/null -w 'HTTP_STATUS:%{http_code}\n' http://127.0.0.1:3000/
    HTTP_STATUS:200
@@ -88,19 +82,17 @@
 
 - `migrations/seed.sql` は `0001_initial.sql` と同じディレクトリにあるため、`d1 migrations apply` で自動適用されます。個別の `bun run db:seed` は不要です。
 - 適用後は `users` に Alice と Bob、`shares` に 2 件が入り、`d1_migrations` に両ファイル名が記録されます。
-- `seed.sql` を再実行しても `INSERT OR IGNORE` により重複しません。
+- `seed.sql` を再実行しても `INSERT OR IGNORE` により重複しません。サンプルユーザーは `password_hash` が NULL（資格情報なし）で、そのメールは登録で乗っ取れません。`0002_registration_sessions.sql` が資格情報列・登録冪等性テーブル・`sessions` テーブルを additive に追加します。
 - サンプルデータを消す場合は、隔離用の一時ディレクトリを削除します。既存ローカル DB のデータは触りません。
 
 ## 注意事項
 
 - `package.json` の `bun run dev` / `bun run db:migrate` / `bun run db:seed` は `--persist-to` を渡さないため、既定の `apps/api/.wrangler` にある既存ローカル DB を対象にします。既存状態を変更しない場合は上記の直接コマンドを使用してください。
 - `wrangler dev` は `--persist-to` を指定しても `apps/api/.wrangler/tmp` に一時バンドルを書き込みます。DB と R2 の state ファイルは変更しません。
-- R2 への書き込み（`/api/files/:key` の POST / DELETE）は未検証です。読み取り一覧のみ確認しています。
+- R2 バインディングは T25 の隔離ローカル検証用に設定だけ残し、公開する R2 経路はありません。
 
 ## API の動作検証
 
-リポジトリルートで `bun run test:api` を実行すると、API の動作を自動で確認できます。一時ディレクトリにだけ既存のマイグレーションを適用し、Wrangler をループバックで起動して、サンプルルートや DB を参照するルートが成功することと、存在しないルートが 404 を返すことを調べます。HTTP ステータスと応答内容の両方を見て、期待と異なれば非 0 で終了します。
+リポジトリルートで `bun run test:api` を実行すると、API の動作を自動で確認できます。一時ディレクトリにだけマイグレーションを適用し、Wrangler をループバックで起動して、`GET /` の成功、撤去済みサンプルルートと存在しないルートの 404、本物の D1 に対する登録（再送・重複・入力不正・Origin・同時実行）を検証し、旧スキーマ DB への additive 移行も確認します。DB の確認では平文パスワードがないこととソルトが異なることだけを見て、実際の資格情報・ハッシュは出力しません。期待と異なれば非 0 で終了します。
 
 ポートは Wrangler が空きポートから選ぶので、同じコマンドを同時に走らせても干渉しません。既存のローカル DB や R2、リモートには書き込みません。終了時や途中で中断したときは、起動したプロセスと一時ディレクトリを片付けます。
-
-サンプルルートの確認は `scripts/test-api.mjs` の `sampleChecks` にまとめてあります。サンプルルートをなくすタスクで、このブロックを削除してください。
