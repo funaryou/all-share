@@ -572,14 +572,13 @@ app.post('/api/auth/logout', async (c) => {
 type SessionUserRow = { user_id: number }
 type MeUserRow = { id: number; name: string }
 
-async function currentUser(c: Ctx): Promise<Response> {
-  c.header('Cache-Control', 'no-store')
-  const unauthorized = () => error(c, 401, 'UNAUTHORIZED', 'Authentication required')
-
+// Validates the session cookie and refreshes last_used_at in one statement.
+// Shared by GET /api/auth/me and authenticated write routes (T09).
+async function authenticatedUserId(c: Ctx): Promise<number | null> {
   const token = readSessionToken(c)
-  if (!token) return unauthorized()
+  if (!token) return null
   const tokenHash = await hashSessionToken(token)
-  if (!tokenHash) return unauthorized()
+  if (!tokenHash) return null
 
   const nowMs = Date.now()
   const nowIso = new Date(nowMs).toISOString()
@@ -595,10 +594,18 @@ async function currentUser(c: Ctx): Promise<Response> {
     'WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ? AND last_used_at > ? ' +
     'RETURNING user_id',
   ).bind(nowIso, tokenHash, nowIso, idleCutoff).first<SessionUserRow>()
-  if (!session) return unauthorized()
+  if (!session) return null
 
   const id = Number(session.user_id)
-  if (!Number.isSafeInteger(id) || id <= 0) return unauthorized()
+  return Number.isSafeInteger(id) && id > 0 ? id : null
+}
+
+async function currentUser(c: Ctx): Promise<Response> {
+  c.header('Cache-Control', 'no-store')
+  const unauthorized = () => error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+
+  const id = await authenticatedUserId(c)
+  if (id === null) return unauthorized()
 
   const user = await c.env.DB.prepare('SELECT id, name FROM users WHERE id = ?')
     .bind(id).first<MeUserRow>()
@@ -617,6 +624,168 @@ async function currentUser(c: Ctx): Promise<Response> {
 // strict routing for the rest of the API.
 app.get('/api/auth/me', currentUser)
 app.get('/api/auth/me/', currentUser)
+
+// --- Repository creation (T09) ----------------------------------------------
+
+const REPOSITORY_NAME_MAX_CHARS = 100
+const REPOSITORY_DESCRIPTION_MAX_CHARS = 500
+
+type RepositoryCreateRequestRow = {
+  repository_id: number
+  root_directory_id: number
+  name: string
+  description: string
+  is_allowed: number
+}
+
+async function findRepositoryCreateRequest(
+  db: D1Database,
+  userId: number,
+  idempotencyKey: string,
+): Promise<RepositoryCreateRequestRow | null> {
+  return db.prepare(
+    'SELECT q.repository_id, q.name, q.description, q.is_allowed, d.id AS root_directory_id ' +
+    'FROM repository_create_requests q ' +
+    'JOIN directories d ON d.repository_id = q.repository_id AND d.parent_id IS NULL ' +
+    'WHERE q.user_id = ? AND q.idempotency_key = ?',
+  ).bind(userId, idempotencyKey).first<RepositoryCreateRequestRow>()
+}
+
+function repositoryCreateResponse(c: Ctx, row: RepositoryCreateRequestRow): Response {
+  return c.json({
+    id: row.repository_id,
+    rootDirectoryId: row.root_directory_id,
+    name: row.name,
+    description: row.description,
+  }, 201)
+}
+
+function replayRepositoryCreate(
+  c: Ctx,
+  row: RepositoryCreateRequestRow,
+  name: string,
+  description: string,
+  isPublic: boolean,
+): Response {
+  if (row.name !== name || row.description !== description || Number(row.is_allowed) !== (isPublic ? 1 : 0)) {
+    return error(c, 409, 'IDEMPOTENCY_KEY_REUSED', 'Idempotency-Key was already used with different content')
+  }
+  return repositoryCreateResponse(c, row)
+}
+
+app.post('/api/repositories', async (c) => {
+  if (!isAllowedOrigin(c)) {
+    return error(c, 403, 'ORIGIN_NOT_ALLOWED', 'Origin is not allowed')
+  }
+  const contentType = c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase()
+  if (contentType !== 'application/json') {
+    return error(c, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json')
+  }
+
+  try {
+    // The actor always comes from the session, never from the body.
+    const actorId = await authenticatedUserId(c)
+    if (actorId === null) {
+      return error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+    }
+
+    const keyHeader = c.req.header('Idempotency-Key')?.trim()
+    if (!keyHeader || !UUID_RE.test(keyHeader)) {
+      return error(c, 400, 'INVALID_IDEMPOTENCY_KEY', 'Idempotency-Key must be a UUID')
+    }
+    const idempotencyKey = keyHeader.toLowerCase()
+
+    const parsed = await readJsonObject(c)
+    if ('error' in parsed) return parsed.error
+    const { name, description, isAllowed } = parsed.body
+    if (typeof name !== 'string') {
+      return error(c, 400, 'INVALID_INPUT', 'name must be a string')
+    }
+    const repoName = name.trim()
+    if (charLength(repoName) < 1 || charLength(repoName) > REPOSITORY_NAME_MAX_CHARS || CONTROL_CHARS_RE.test(repoName)) {
+      return error(c, 400, 'INVALID_INPUT', `name must be 1-${REPOSITORY_NAME_MAX_CHARS} characters`)
+    }
+    if (description !== undefined && typeof description !== 'string') {
+      return error(c, 400, 'INVALID_INPUT', 'description must be a string')
+    }
+    const repoDescription = (description ?? '').trim()
+    if (charLength(repoDescription) > REPOSITORY_DESCRIPTION_MAX_CHARS) {
+      return error(c, 400, 'INVALID_INPUT', `description must be ${REPOSITORY_DESCRIPTION_MAX_CHARS} characters or fewer`)
+    }
+    if (isAllowed !== undefined && isAllowed !== null && typeof isAllowed !== 'boolean') {
+      return error(c, 400, 'INVALID_INPUT', 'isAllowed must be a boolean or null')
+    }
+    // Unspecified and null both mean private. Public is stored only as the
+    // default role's view permission, never as a separate repository flag.
+    const isPublic = isAllowed === true
+
+    const db = c.env.DB
+    const existing = await findRepositoryCreateRequest(db, actorId, idempotencyKey)
+    if (existing) return replayRepositoryCreate(c, existing, repoName, repoDescription, isPublic)
+
+    const requestScope = 'FROM repository_create_requests WHERE user_id = ? AND idempotency_key = ?'
+    // One D1 batch = one transaction. The request insert directly after the
+    // repository insert is the guard: a concurrent same-key request hits the
+    // composite primary key and rolls the whole batch back. Every later
+    // statement resolves its ids through that request row, so a failure
+    // cannot leave a repository without its owner/default/GUEST/root rows.
+    const statements: D1PreparedStatement[] = [
+      db.prepare('INSERT INTO repositories (owner_id, name, description) VALUES (?, ?, ?)')
+        .bind(actorId, repoName, repoDescription),
+      db.prepare(
+        'INSERT INTO repository_create_requests (user_id, idempotency_key, repository_id, name, description, is_allowed) ' +
+        'SELECT ?, ?, last_insert_rowid(), ?, ?, ?',
+      ).bind(actorId, idempotencyKey, repoName, repoDescription, isPublic ? 1 : 0),
+      db.prepare(`INSERT INTO members (repository_id, user_id) SELECT repository_id, ? ${requestScope}`)
+        .bind(actorId, actorId, idempotencyKey),
+      db.prepare(`INSERT INTO roles (repository_id, name, priority) SELECT repository_id, 'owner', 1 ${requestScope}`)
+        .bind(actorId, idempotencyKey),
+      db.prepare(`INSERT INTO roles (repository_id, name, priority) SELECT repository_id, 'default', 0 ${requestScope}`)
+        .bind(actorId, idempotencyKey),
+      db.prepare(`INSERT INTO roles (repository_id, name, priority) SELECT repository_id, 'GUEST', 100 ${requestScope}`)
+        .bind(actorId, idempotencyKey),
+      db.prepare(
+        'INSERT INTO member_roles (member_id, role_id) ' +
+        'SELECT m.id, r.id FROM members m ' +
+        'JOIN roles r ON r.repository_id = m.repository_id ' +
+        'JOIN repository_create_requests q ON q.repository_id = m.repository_id ' +
+        "WHERE q.user_id = ? AND q.idempotency_key = ? AND m.user_id = q.user_id AND r.name = 'owner'",
+      ).bind(actorId, idempotencyKey),
+      db.prepare(`INSERT INTO directories (repository_id, parent_id, name) SELECT repository_id, NULL, 'root' ${requestScope}`)
+        .bind(actorId, idempotencyKey),
+      db.prepare(
+        'INSERT INTO role_permissions (role_id, permission_id, is_allowed) ' +
+        'SELECT r.id, p.id, ? FROM roles r ' +
+        'CROSS JOIN permissions p ' +
+        'JOIN repository_create_requests q ON q.repository_id = r.repository_id ' +
+        "WHERE q.user_id = ? AND q.idempotency_key = ? AND r.name = 'default' AND p.key = 'view'",
+      ).bind(isPublic ? 1 : 0, actorId, idempotencyKey),
+      // GUEST starts with an explicit deny; share-link work (T32) grants it.
+      db.prepare(
+        'INSERT INTO role_permissions (role_id, permission_id, is_allowed) ' +
+        'SELECT r.id, p.id, 0 FROM roles r ' +
+        'CROSS JOIN permissions p ' +
+        'JOIN repository_create_requests q ON q.repository_id = r.repository_id ' +
+        "WHERE q.user_id = ? AND q.idempotency_key = ? AND r.name = 'GUEST' AND p.key = 'view'",
+      ).bind(actorId, idempotencyKey),
+    ]
+
+    try {
+      await db.batch(statements)
+    } catch {
+      // A lost same-key race is re-read as replay (same content) or 409.
+      const raced = await findRepositoryCreateRequest(db, actorId, idempotencyKey)
+      if (raced) return replayRepositoryCreate(c, raced, repoName, repoDescription, isPublic)
+      return error(c, 500, 'INTERNAL_ERROR', 'Repository creation failed')
+    }
+
+    const created = await findRepositoryCreateRequest(db, actorId, idempotencyKey)
+    if (!created) return error(c, 500, 'INTERNAL_ERROR', 'Repository creation failed')
+    return repositoryCreateResponse(c, created)
+  } catch {
+    return error(c, 500, 'INTERNAL_ERROR', 'Repository creation failed')
+  }
+})
 
 app.notFound((c) => {
   return c.json({ error: { code: 'NOT_FOUND', message: 'Not found' } }, 404)

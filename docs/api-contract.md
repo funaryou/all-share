@@ -13,7 +13,7 @@ T02 の整理に使用したローカル共有資料です。[実装計画](../.
 - IDは正の安全整数で、上限は `9,007,199,254,740,991` です。日時はUTCのISO 8601です。
 - 対象はリソース名とIDで指定します（例: `repositories/{repositoryId}`）。パスパラメータ名はcamelCaseです。
 - 本文なしの更新成功は `204`、非公開取得は存在を隠す `404` です。共有リンクを解決できない場合も一律 `404` です。取得時の画面分岐はステータスで行い、エラー本文は API ごとに必要に応じて定義します。登録の作成成功は `201` を T04 で決定しました。その他の作成成功ステータスは未確定です。
-- 作成要求は再送キーで重複を防ぎます。同一操作の再送では同じキーを使い、同じキーで内容が異なる要求は拒否します。登録では `Idempotency-Key` ヘッダーに UUID を必須とし、DB の一意制約と同一トランザクションで扱います（後述）。その他の作成 API のキー送付形式と保持期間は未確定です。
+- 作成要求は再送キーで重複を防ぎます。同一操作の再送では同じキーを使い、同じキーで内容が異なる要求は拒否します。登録では `Idempotency-Key` ヘッダーに UUID を必須とし、DB の一意制約と同一トランザクションで扱います（後述）。リポジトリ作成（T09）も同じく UUID を必須とし、actor とキーの組で一意にします。その他の作成 API のキー送付形式と保持期間は未確定です。
 - 配列は全置換に揃えます。省略は変更なし、空配列は明示設定の全解除、`null` は入力エラー、`allowed: null` は明示設定の解除として扱う案です。元の草案への反映は未完了です。新規作成に「変更なし」の意味はありません。
 - リポジトリ作成時にowner情報、`default`、`GUEST`、初期ルートを一体で作り、再送しても重複しません。`rootDirectoryId` は草案の作成応答の直下と、詳細応答の `repository` 内に記載されています。ルートは削除・移動できません。
 
@@ -54,6 +54,15 @@ API 草案に反映したパスと型の修正です。
 - 現在ユーザーのセッション更新: 同一リクエスト時刻に `UPDATE sessions SET last_used_at = max(last_used_at, ?) WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ? AND last_used_at > ? RETURNING user_id` を1文で実行し、期限判定と更新を一体化します（T05 の `last_used_at` / `expires_at` は ISO UTC 文字列）。絶対期限はログインから8時間、無操作は30分で、`>` の境界を含む期限切れではセッションを復活させません。`max()` により、同時実行で古い時刻を持つリクエストが新しい `last_used_at` を戻すこともありません。期限切れ行の `revoked_at` は変更しません。
 - 登録・ログイン応答の `name`、`icon` と現在ユーザー応答の `userName`、`iconUrl`、`userProfile` は表記が異なります。T06 は草案の表記をそのまま採用し、既存の `name` を `userName` に、`icon: ''` を `iconUrl: ''` に対応付け、`userProfile` を空文字列としています。API 全体での表記統一は未確定です。
 
+## リポジトリ作成（T09 実装済み）
+
+- 実装パスは `POST /api/repositories` です。認証は既存のセッション Cookie 必須で、actor はセッションから取得します（本文の利用者 ID は受け取りません）。`Origin` は登録・ログインと同じ完全一致、`Content-Type: application/json` 必須、本文 8192 バイト以下、`Idempotency-Key` は UUID 必須です。
+- 要求は `name`（トリム後 1〜100 文字）、`description`（省略可、トリム後 500 文字以下）、`isAllowed`（`true`/`false`/`null`、省略可）です。`isAllowed` が未指定または `null` のときは非公開を既定とし、`true` のときだけ公開します。公開設定は `default` ロールの `view` 許可で表し、`repositories` に独立した公開フラグを二重保存しません。`GUEST` の `view` は作成時に明示的な拒否（`is_allowed = 0`）で初期化し、共有リンクからの権限付与は T32 に引き継ぎます。
+- 成功は `201` で `{ id, rootDirectoryId, name, description }` です。1 回の D1 バッチで、リポジトリ（`owner_id` が owner 判定の根拠）、owner の membership と owner ロール割当、`default`・`GUEST` ロール、ルートディレクトリ、ユーザー別の再送記録を一体作成します。途中失敗は全行がロールバックされます。
+- 同一 actor・同一キー・正規化後の同一内容（トリムした `name`/`description` と `isAllowed` の真偽）の再送は同じ `201` を返し、内容が異なれば `409 IDEMPOTENCY_KEY_REUSED` です。別 actor の同じキーは別要求として扱い、並行作成でも 1 件だけ作成されます。
+- エラーは共通形式で、`400 INVALID_IDEMPOTENCY_KEY`、`400 INVALID_INPUT`、`401 UNAUTHORIZED`、`403 ORIGIN_NOT_ALLOWED`、`409 IDEMPOTENCY_KEY_REUSED`、`413 PAYLOAD_TOO_LARGE`、`415 UNSUPPORTED_MEDIA_TYPE`、`500 INTERNAL_ERROR` です。
+- スキーマ制約: `roles` は同一リポジトリ内で `priority` と `name` が一意、`directories` はリポジトリ内のルート（`parent_id IS NULL`）が一意で、複合外部キーにより親も同一リポジトリに限定されます。`member_roles` はトリガで member と role の同一リポジトリを強制します。
+
 ## 不足している機能とタスク対応
 
 | 不足している機能 | 対応タスク |
@@ -74,6 +83,7 @@ API 草案に反映したパスと型の修正です。
 
 - T04 で決定済み: サーバー管理セッション（DB のダイジェスト管理）+ Cookie 方式の準備、Argon2id 保存、登録の実装パス・検証・エラー、Web と API は T07 で同一オリジン `/api` リバースプロキシ接続。フォルダ優先とページ上限は T13 で決定します。
 - T06 で決定済み: 現在ユーザーの実装パス（`/api/auth/me` と草案の `/api/auth/me/` のみ）、本人のみの応答項目、未設定値の空文字列、認証失敗の統一 `401` と `no-store`、1文の UPDATE による期限判定と `last_used_at` 更新。登録・ログイン応答との表記統一は未確定のままです。
+- T09 で決定済み: `POST /api/repositories` の実装パス、UUID の `Idempotency-Key`（actor 別に一意）、`isAllowed` の未指定または `null` は非公開、公開は `default` の `view` 許可、`GUEST` の初期拒否、owner/default/GUEST/ルートの一体作成。再送記録の保持期間と掃除は未確定です。
 - 公開配信・本番運用条件は未確定です: 本番の実 Web Origin と `ALLOWED_ORIGINS` の値、Cloudflare のプランと CPU 予算（Argon2id 19MiB が収まるか未検証）、登録 `Idempotency-Key` の保持期間と掃除を含みます。Cookie の開発用 HTTP 例外の分離方法とログイン試行の制限は T05 で決定しました（上記）。
 - 保存先と環境変数の既定値、分割転送の初期採用は T25 で、引用の権限と引用元削除時の扱いは T29 で決定します。
 - GUESTリンクの対象範囲、ログインと受諾の要否、期限の既定値は T32 で、元の親がない場合の復元は T34 で、一括操作の部分成功と最大件数は T38 で決定します。
