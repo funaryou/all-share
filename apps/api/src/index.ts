@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import type { Context } from 'hono'
+import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import { hashPassword, verifyPassword } from './password'
 
@@ -22,6 +23,21 @@ const PASSWORD_MAX_CHARS = 128
 const LOCAL_DEFAULT_ORIGINS = ['http://127.0.0.1:3000', 'http://localhost:3000']
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/
+const SESSION_COOKIE_NAME = 'allshare-session'
+const SESSION_ABSOLUTE_MS = 8 * 60 * 60 * 1000
+const TOKEN_BYTES = 32
+// Same-format dummy Argon2id hash (zero salt/hash): unknown or credential-less
+// accounts pay the same verification cost as a wrong password, so the login
+// endpoint does not reveal whether an email exists or has credentials.
+const DUMMY_PASSWORD_HASH = `argon2id$v=19$m=19456,t=2,p=1$${'0'.repeat(32)}$${'0'.repeat(64)}`
+// Login throttling in D1 (same store as sessions): fixed 15-minute window,
+// counted for unknown emails too so lockout reveals nothing about existence.
+// The per-email limit alone would not stop password spraying across many
+// accounts, hence the separate per-IP limit (CF-Connecting-IP, set by the
+// Cloudflare edge; absent locally, where only the email limit applies).
+const LOGIN_WINDOW_MS = 15 * 60 * 1000
+const LOGIN_EMAIL_MAX_FAILURES = 5
+const LOGIN_IP_MAX_FAILURES = 10
 
 type Ctx = Context<{ Bindings: Bindings }>
 
@@ -61,6 +77,226 @@ function isValidEmail(email: string): boolean {
     if (!/^[a-z0-9-]+$/.test(label) || label.startsWith('-') || label.endsWith('-')) return false
   }
   return labels[labels.length - 1].length >= 2
+}
+
+// Size-capped body read shared by register/login/logout cookie-changing
+// requests. Returns an error Response (413) instead of text when oversized.
+async function readBodyWithinLimit(c: Ctx): Promise<{ text: string } | { error: Response }> {
+  const declaredLength = Number(c.req.header('Content-Length'))
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    return { error: error(c, 413, 'PAYLOAD_TOO_LARGE', 'Request body is too large') }
+  }
+  // Streamed read with a hard cap, so a chunked body without Content-Length
+  // is rejected while reading instead of being buffered whole first.
+  const reader = c.req.raw.body?.getReader()
+  if (!reader) {
+    const text = await c.req.text()
+    if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
+      return { error: error(c, 413, 'PAYLOAD_TOO_LARGE', 'Request body is too large') }
+    }
+    return { text }
+  }
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.length
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel()
+      return { error: error(c, 413, 'PAYLOAD_TOO_LARGE', 'Request body is too large') }
+    }
+    chunks.push(value)
+  }
+  const buf = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) { buf.set(chunk, offset); offset += chunk.length }
+  return { text: new TextDecoder().decode(buf) }
+}
+
+async function readJsonObject(c: Ctx): Promise<{ body: Record<string, unknown> } | { error: Response }> {
+  const read = await readBodyWithinLimit(c)
+  if ('error' in read) return read
+  let body: unknown
+  try { body = JSON.parse(read.text) } catch {
+    return { error: error(c, 400, 'INVALID_INPUT', 'Request body must be valid JSON') }
+  }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: error(c, 400, 'INVALID_INPUT', 'Request body must be a JSON object') }
+  }
+  return { body: body as Record<string, unknown> }
+}
+
+// --- Sessions (T05; T06 reuses hashSessionToken for /me-style checks) -------
+
+export async function sha256Hex(data: BufferSource): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', data)
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = ''
+  for (const b of bytes) binary += String.fromCharCode(b)
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
+}
+
+function base64UrlToBytes(value: string): Uint8Array | null {
+  // 32 raw bytes encode to exactly 43 unpadded base64url characters.
+  if (!/^[A-Za-z0-9_-]{43}$/.test(value)) return null
+  try {
+    const binary = atob(value.replaceAll('-', '+').replaceAll('_', '/') + '=')
+    if (binary.length !== TOKEN_BYTES) return null
+    const bytes = new Uint8Array(TOKEN_BYTES)
+    for (let i = 0; i < TOKEN_BYTES; i += 1) bytes[i] = binary.charCodeAt(i)
+    return bytes
+  } catch {
+    return null
+  }
+}
+
+async function createSessionToken(): Promise<{ token: string; tokenHash: string }> {
+  const raw = crypto.getRandomValues(new Uint8Array(TOKEN_BYTES))
+  return { token: bytesToBase64Url(raw), tokenHash: await sha256Hex(raw) }
+}
+
+// Digest stored in sessions.token_hash. Only the digest is kept; the raw
+// token exists solely in the client's cookie.
+export async function hashSessionToken(token: string): Promise<string | null> {
+  const raw = base64UrlToBytes(token)
+  return raw ? sha256Hex(raw) : null
+}
+
+// Secure (__Host-) cookies everywhere except the plain-HTTP loopback
+// local-development exception. That exception applies only with no public
+// deployment config: when ALLOWED_ORIGINS is configured, cookies are always
+// Secure/__Host-, even if a proxy forwards the request over HTTP to a
+// loopback worker URL. Decided from operator config and the request URL
+// only (never X-Forwarded-Host), mirroring the Origin rule.
+function useSecureSessionCookie(c: Ctx): boolean {
+  if (c.env.ALLOWED_ORIGINS?.trim()) return true
+  try {
+    const url = new URL(c.req.url)
+    const loopbackHttp = url.protocol === 'http:' &&
+      ['127.0.0.1', 'localhost', '::1'].includes(url.hostname)
+    return !loopbackHttp
+  } catch {
+    return true
+  }
+}
+
+function sessionCookieOptions(c: Ctx): {
+  prefix?: 'host'
+  httpOnly: true
+  sameSite: 'Lax'
+  path: string
+  secure?: boolean
+} {
+  if (useSecureSessionCookie(c)) {
+    // prefix 'host' forces Secure + Path=/ + no Domain (__Host- rules).
+    return { prefix: 'host', httpOnly: true, sameSite: 'Lax', path: '/' }
+  }
+  return { httpOnly: true, sameSite: 'Lax', path: '/', secure: false }
+}
+
+function readSessionToken(c: Ctx): string | undefined {
+  return useSecureSessionCookie(c)
+    ? getCookie(c, SESSION_COOKIE_NAME, 'host')
+    : getCookie(c, SESSION_COOKIE_NAME)
+}
+
+// --- Login attempt limiting (D1 login_attempts; subjects are SHA-256 hashes)
+
+type AttemptSubject = { hash: string; limit: number }
+type AttemptRow = {
+  subject_hash: string
+  failures: number
+  window_started_at: string
+  locked_until: string | null
+}
+
+async function loginAttemptSubjects(c: Ctx, normalizedEmail: string): Promise<AttemptSubject[]> {
+  const subjects: AttemptSubject[] = [{
+    hash: await sha256Hex(new TextEncoder().encode(`email:${normalizedEmail}`)),
+    limit: LOGIN_EMAIL_MAX_FAILURES,
+  }]
+  const ip = c.req.header('CF-Connecting-IP')?.trim()
+  if (ip && ip.length <= 128) {
+    subjects.push({
+      hash: await sha256Hex(new TextEncoder().encode(`ip:${ip}`)),
+      limit: LOGIN_IP_MAX_FAILURES,
+    })
+  }
+  return subjects
+}
+
+// Pre-check snapshot only: it may be stale by the time the (slow) password
+// verification finishes, so concurrent attempts can slip past it. That is
+// why failures are recorded with the atomic upsert below instead of this
+// snapshot's count + 1, which would lose increments from parallel requests.
+async function fetchAttempts(db: D1Database, subjects: AttemptSubject[]): Promise<Map<string, AttemptRow>> {
+  const byHash = new Map<string, AttemptRow>()
+  if (subjects.length === 0) return byHash
+  const placeholders = subjects.map(() => '?').join(',')
+  const { results } = await db.prepare(
+    `SELECT subject_hash, failures, window_started_at, locked_until FROM login_attempts WHERE subject_hash IN (${placeholders})`,
+  ).bind(...subjects.map((s) => s.hash)).all<AttemptRow>()
+  for (const row of results) byHash.set(row.subject_hash, row)
+  return byHash
+}
+
+function isAttemptLocked(row: AttemptRow | undefined, nowMs: number): boolean {
+  if (!row?.locked_until) return false
+  const lockedUntil = Date.parse(row.locked_until)
+  return Number.isFinite(lockedUntil) && lockedUntil > nowMs
+}
+
+// Atomic failure recording: the upsert computes the window reset, the
+// increment and locked_until from the row currently in DB, inside a single
+// statement per subject, so parallel failures never overwrite each other.
+// Note the remaining burst limit: attempts that all pass the pre-check
+// before any of them records its failure can push the count past the
+// threshold by that concurrency amount; from the next attempt on, the
+// recorded lock applies.
+async function recordLoginFailures(
+  db: D1Database,
+  subjects: AttemptSubject[],
+  nowIso: string,
+): Promise<void> {
+  const nowMs = Date.parse(nowIso)
+  // A window is expired when window_started_at <= cutoff (now - window).
+  const cutoff = new Date(nowMs - LOGIN_WINDOW_MS).toISOString()
+  const windowExpired = 'login_attempts.window_started_at <= ?'
+  const effectiveFailures =
+    `CASE WHEN ${windowExpired} THEN 1 ELSE login_attempts.failures + 1 END`
+  const effectiveWindowStart =
+    `CASE WHEN ${windowExpired} THEN excluded.window_started_at ELSE login_attempts.window_started_at END`
+  const statements = subjects.map((subject) => db.prepare(
+    'INSERT INTO login_attempts (subject_hash, failures, window_started_at, locked_until, updated_at) ' +
+    'VALUES (?, 1, ?, NULL, ?) ' +
+    'ON CONFLICT(subject_hash) DO UPDATE SET ' +
+    `failures = ${effectiveFailures}, ` +
+    `window_started_at = ${effectiveWindowStart}, ` +
+    'locked_until = CASE ' +
+    `WHEN (${effectiveFailures}) >= ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', ${effectiveWindowStart}, '+${LOGIN_WINDOW_MS / 1000} seconds') ` +
+    `WHEN ${windowExpired} THEN NULL ` +
+    'ELSE login_attempts.locked_until END, ' +
+    'updated_at = excluded.updated_at',
+  ).bind(
+    subject.hash, nowIso, nowIso,
+    cutoff, // failures CASE
+    cutoff, // window CASE
+    cutoff, subject.limit, // locked_until: effective failures >= limit
+    cutoff, // locked_until: effective window start
+    cutoff, // locked_until: expired -> NULL
+  ))
+  // Bound table growth under spraying: subjects whose fixed window has fully
+  // expired are already treated as reset on their next failure, so dropping
+  // them here changes no lockout semantics. (Freshly upserted rows have
+  // window_started_at = now or still inside the window, so they survive.)
+  statements.push(db.prepare(
+    'DELETE FROM login_attempts WHERE window_started_at <= ?',
+  ).bind(new Date(nowMs - LOGIN_WINDOW_MS).toISOString()))
+  await db.batch(statements)
 }
 
 type RegistrationRow = {
@@ -114,46 +350,9 @@ app.post('/api/auth/register', async (c) => {
   }
   const idempotencyKey = keyHeader.toLowerCase()
 
-  const declaredLength = Number(c.req.header('Content-Length'))
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
-    return error(c, 413, 'PAYLOAD_TOO_LARGE', 'Request body is too large')
-  }
-  // Streamed read with a hard cap, so a chunked body without Content-Length
-  // is rejected while reading instead of being buffered whole first.
-  const reader = c.req.raw.body?.getReader()
-  let text: string
-  if (!reader) {
-    text = await c.req.text()
-    if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
-      return error(c, 413, 'PAYLOAD_TOO_LARGE', 'Request body is too large')
-    }
-  } else {
-    const chunks: Uint8Array[] = []
-    let total = 0
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.length
-      if (total > MAX_BODY_BYTES) {
-        await reader.cancel()
-        return error(c, 413, 'PAYLOAD_TOO_LARGE', 'Request body is too large')
-      }
-      chunks.push(value)
-    }
-    const buf = new Uint8Array(total)
-    let offset = 0
-    for (const chunk of chunks) { buf.set(chunk, offset); offset += chunk.length }
-    text = new TextDecoder().decode(buf)
-  }
-
-  let body: unknown
-  try { body = JSON.parse(text) } catch {
-    return error(c, 400, 'INVALID_INPUT', 'Request body must be valid JSON')
-  }
-  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
-    return error(c, 400, 'INVALID_INPUT', 'Request body must be a JSON object')
-  }
-  const { user, email, password, checkPassword } = body as Record<string, unknown>
+  const parsed = await readJsonObject(c)
+  if ('error' in parsed) return parsed.error
+  const { user, email, password, checkPassword } = parsed.body
   if (typeof user !== 'string' || typeof email !== 'string' || typeof password !== 'string' || typeof checkPassword !== 'string') {
     return error(c, 400, 'INVALID_INPUT', 'user, email, password and checkPassword must be strings')
   }
@@ -236,6 +435,134 @@ app.post('/api/auth/register', async (c) => {
     // Deliberately no logging of request data or exception details (credentials).
     return error(c, 500, 'INTERNAL_ERROR', 'Registration failed')
   }
+})
+
+type LoginUserRow = {
+  id: number
+  name: string
+  password_hash: string
+}
+
+app.post('/api/auth/login', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  if (!isAllowedOrigin(c)) {
+    return error(c, 403, 'ORIGIN_NOT_ALLOWED', 'Origin is not allowed')
+  }
+  const contentType = c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase()
+  if (contentType !== 'application/json') {
+    return error(c, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json')
+  }
+  const parsed = await readJsonObject(c)
+  if ('error' in parsed) return parsed.error
+  const { email, password } = parsed.body
+  if (typeof email !== 'string' || typeof password !== 'string') {
+    return error(c, 400, 'INVALID_INPUT', 'email and password must be strings')
+  }
+  // Email is normalized as at registration; the password is used exactly as
+  // sent. Any other credential-shaped failure (unknown email, wrong
+  // password, credential-less/sample account, malformed email) takes the
+  // same unified 401 path below, so nothing about account existence leaks.
+  const normalizedEmail = email.trim().toLowerCase()
+
+  try {
+    const now = new Date()
+    const nowIso = now.toISOString()
+    const nowMs = now.getTime()
+
+    const subjects = await loginAttemptSubjects(c, normalizedEmail)
+    const attempts = await fetchAttempts(c.env.DB, subjects)
+    if (subjects.some((s) => isAttemptLocked(attempts.get(s.hash), nowMs))) {
+      return error(c, 429, 'TOO_MANY_ATTEMPTS', 'Too many failed login attempts. Try again later.')
+    }
+
+    // Only rows that actually hold credentials can authenticate. On an old
+    // database several case-variant rows may share this normalized email,
+    // but they are credential-less, so they are excluded here (the dummy
+    // verification below handles that case with identical cost).
+    const user = await c.env.DB.prepare(
+      'SELECT id, name, password_hash FROM users ' +
+      'WHERE lower(email) = ? AND password_hash IS NOT NULL AND password_hash <> \'\' ORDER BY id LIMIT 1',
+    ).bind(normalizedEmail).first<LoginUserRow>()
+
+    let authenticated = false
+    if (user) {
+      authenticated = await verifyPassword(password, user.password_hash)
+    } else {
+      // Unknown email or only credential-less rows: pay the same Argon2id
+      // verification cost against the dummy hash and discard the result.
+      await verifyPassword(password, DUMMY_PASSWORD_HASH)
+    }
+
+    if (!user || !authenticated) {
+      await recordLoginFailures(c.env.DB, subjects, nowIso)
+      return error(c, 401, 'INVALID_CREDENTIALS', 'Invalid email or password')
+    }
+
+    // New opaque token (32 random bytes); only its SHA-256 digest is stored.
+    // Absolute expiry is created_at + 8h; the 30-minute idle rule is applied
+    // by T06 on last_used_at.
+    const { token, tokenHash } = await createSessionToken()
+    const expiresAt = new Date(nowMs + SESSION_ABSOLUTE_MS).toISOString()
+    const statements: D1PreparedStatement[] = []
+    // Rotation: a login carrying an existing session cookie revokes that
+    // session in the same batch transaction that inserts the new one.
+    const existingToken = readSessionToken(c)
+    const existingHash = existingToken ? await hashSessionToken(existingToken) : null
+    if (existingHash) {
+      statements.push(c.env.DB.prepare(
+        'UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL',
+      ).bind(nowIso, existingHash))
+    }
+    statements.push(c.env.DB.prepare(
+      'INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_used_at, revoked_at) VALUES (?, ?, ?, ?, ?, NULL)',
+    ).bind(tokenHash, user.id, nowIso, expiresAt, nowIso))
+    // A successful login clears that email's failure counter (not the IP
+    // counter, which also tracks spraying across accounts).
+    statements.push(c.env.DB.prepare(
+      'DELETE FROM login_attempts WHERE subject_hash = ?',
+    ).bind(subjects[0].hash))
+    await c.env.DB.batch(statements)
+
+    setCookie(c, SESSION_COOKIE_NAME, token, {
+      ...sessionCookieOptions(c),
+      maxAge: SESSION_ABSOLUTE_MS / 1000,
+    })
+    return c.json({ user: { id: user.id, name: user.name, icon: '' } }, 200)
+  } catch {
+    // Deliberately no logging of request data, headers or exception details.
+    return error(c, 500, 'INTERNAL_ERROR', 'Login failed')
+  }
+})
+
+app.post('/api/auth/logout', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  if (!isAllowedOrigin(c)) {
+    return error(c, 403, 'ORIGIN_NOT_ALLOWED', 'Origin is not allowed')
+  }
+  const contentType = c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase()
+  if (contentType !== 'application/json') {
+    return error(c, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json')
+  }
+  // Body is ignored, but the same size cap as the other cookie-changing
+  // requests applies. Origin + JSON Content-Type are the CSRF defenses here.
+  const read = await readBodyWithinLimit(c)
+  if ('error' in read) return read.error
+
+  try {
+    const existing = readSessionToken(c)
+    const tokenHash = existing ? await hashSessionToken(existing) : null
+    if (tokenHash) {
+      await c.env.DB.prepare(
+        'UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL',
+      ).bind(new Date().toISOString(), tokenHash).run()
+    }
+  } catch {
+    return error(c, 500, 'INTERNAL_ERROR', 'Logout failed')
+  }
+  // Same cookie attributes as login set, so the browser drops exactly that
+  // cookie. Replaying this request (already revoked / no cookie) stays 204.
+  deleteCookie(c, SESSION_COOKIE_NAME, sessionCookieOptions(c))
+  return c.body(null, 204)
 })
 
 app.notFound((c) => {

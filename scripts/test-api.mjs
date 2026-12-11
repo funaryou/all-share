@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -74,6 +74,53 @@ function expectRegister(name, res, status, code) {
   record(name, ok, `expected ${status}${code ? `/${code}` : ''}, got ${res.status}`);
   return res;
 }
+
+// options: { origin, contentType, rawBody, cookie, ip } (contentType: null omits it)
+async function login(base, bodyObj, opts = {}) {
+  const headers = {};
+  const origin = 'origin' in opts ? opts.origin : ORIGIN_LOCAL;
+  if (origin !== null) headers.Origin = origin;
+  const contentType = 'contentType' in opts ? opts.contentType : 'application/json';
+  if (contentType !== null) headers['Content-Type'] = contentType;
+  if (opts.cookie) headers.Cookie = opts.cookie;
+  if (opts.ip) headers['CF-Connecting-IP'] = opts.ip;
+  const body = opts.rawBody ?? JSON.stringify(bodyObj);
+  return request(base, { method: 'POST', path: '/api/auth/login', headers, body });
+}
+
+async function logout(base, opts = {}) {
+  const headers = {};
+  const origin = 'origin' in opts ? opts.origin : ORIGIN_LOCAL;
+  if (origin !== null) headers.Origin = origin;
+  const contentType = 'contentType' in opts ? opts.contentType : 'application/json';
+  if (contentType !== null) headers['Content-Type'] = contentType;
+  if (opts.cookie) headers.Cookie = opts.cookie;
+  const body = opts.rawBody ?? '{}';
+  return request(base, { method: 'POST', path: '/api/auth/logout', headers, body });
+}
+
+function setCookieList(res) {
+  const sc = res.headers['set-cookie'];
+  if (!sc) return [];
+  return Array.isArray(sc) ? sc : [sc];
+}
+
+// Cookie values are credentials: parsed in memory, never printed on failure.
+function cookiePairOf(res) {
+  return (setCookieList(res)[0] ?? '').split(';')[0];
+}
+function cookieValueOf(pair) {
+  const i = pair.indexOf('=');
+  return i < 0 ? '' : pair.slice(i + 1);
+}
+function cookieAttrsOf(res) {
+  return (setCookieList(res)[0] ?? '').split(';').slice(1).map((a) => a.trim());
+}
+function hasAttr(attrs, name) {
+  return attrs.some((a) => a === name || a.startsWith(`${name}=`));
+}
+const sha256HexOfToken = (tok) => createHash('sha256').update(Buffer.from(tok, 'base64url')).digest('hex');
+const sha256HexOfText = (s) => createHash('sha256').update(s, 'utf8').digest('hex');
 
 // --- Worker lifecycle --------------------------------------------------------
 function killGroup(child, sig) {
@@ -178,6 +225,8 @@ const PW = {
   grace: 'grace-test-password-06',
   ivan: 'ivan-test-password-07',
   prod: 'prod-test-password-08',
+  login: 'login-test-password-09',
+  wrong: 'wrong-test-password-99',
 };
 const ALL_PASSWORDS = Object.values(PW);
 
@@ -396,6 +445,230 @@ async function phaseFresh() {
     emailIdx.length === 1 && !/unique/i.test(emailIdx[0]?.sql ?? ''));
 }
 
+async function phaseLoginLogout() {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-login-'));
+  tmps.add(tmp);
+  runWrangler(['d1', 'migrations', 'apply', 'allshare-db', '--local', '--persist-to', tmp]);
+  console.log('ok migrations applied (login)');
+  let base = await startWorker(tmp);
+  console.log('ok worker ready (login)');
+
+  const loginUserBody = { user: 'Login Test', email: 'Login@Example.com', password: PW.login, checkPassword: PW.login };
+  let res = await register(base, loginUserBody);
+  expectRegister('login phase: register Login Test -> 201', res, 201);
+  const loginUserId = res.json?.user?.id;
+  record('login phase: registered id is a positive integer', Number.isInteger(loginUserId) && loginUserId > 0);
+
+  // Undefined methods stay undefined (no /me in T05 either).
+  res = await request(base, { path: '/api/auth/login' });
+  record('GET /api/auth/login -> 404', res.status === 404, `got ${res.status}`);
+  res = await request(base, { path: '/api/auth/logout' });
+  record('GET /api/auth/logout -> 404', res.status === 404, `got ${res.status}`);
+  res = await request(base, { path: '/api/auth/me' });
+  record('GET /api/auth/me not added in T05 -> 404', res.status === 404, `got ${res.status}`);
+
+  const creds = { email: 'login@example.com', password: PW.login };
+
+  // Same Origin/JSON restrictions as registration (login changes a cookie).
+  res = await login(base, creds, { origin: 'https://evil.example.com' });
+  record('login evil Origin -> 403, no cookie', res.status === 403 && setCookieList(res).length === 0, `got ${res.status}`);
+  res = await login(base, creds, { origin: null });
+  record('login missing Origin -> 403', res.status === 403, `got ${res.status}`);
+  res = await login(base, creds, { contentType: 'text/plain' });
+  record('login text/plain -> 415', res.status === 415, `got ${res.status}`);
+  res = await login(base, null, { rawBody: '{not json' });
+  record('login malformed JSON -> 400', res.status === 400, `got ${res.status}`);
+  res = await login(base, { email: 'login@example.com' });
+  record('login missing password -> 400', res.status === 400, `got ${res.status}`);
+
+  // Credential failures are unified: unknown email, wrong password and the
+  // credential-less sample account all return the identical 401 body.
+  const unknownRes = await login(base, { email: 'nobody@example.com', password: PW.wrong });
+  record('login unknown email -> 401 INVALID_CREDENTIALS, no cookie',
+    unknownRes.status === 401 && unknownRes.json?.error?.code === 'INVALID_CREDENTIALS' && setCookieList(unknownRes).length === 0,
+    `got ${unknownRes.status}`);
+  const credFailBody = JSON.stringify(unknownRes.json);
+  const wrongRes = await login(base, { email: 'login@example.com', password: PW.wrong });
+  record('login wrong password -> identical 401 body',
+    wrongRes.status === 401 && JSON.stringify(wrongRes.json) === credFailBody && setCookieList(wrongRes).length === 0,
+    `got ${wrongRes.status}`);
+  const sampleRes = await login(base, { email: 'alice@example.com', password: PW.wrong });
+  record('login sample account (no password_hash) -> identical 401 body',
+    sampleRes.status === 401 && JSON.stringify(sampleRes.json) === credFailBody,
+    `got ${sampleRes.status}`);
+  const sampleUpperRes = await login(base, { email: 'ALICE@EXAMPLE.COM', password: PW.wrong });
+  record('login sample account uppercase email -> identical 401 body',
+    sampleUpperRes.status === 401 && JSON.stringify(sampleUpperRes.json) === credFailBody,
+    `got ${sampleUpperRes.status}`);
+
+  // Successful login (loopback HTTP dev profile): plain cookie name, not Secure.
+  res = await login(base, { email: 'LOGIN@EXAMPLE.COM', password: PW.login });
+  record('login success -> 200', res.status === 200, `got ${res.status}`);
+  record('login success response shape (id/name/icon only)',
+    res.json?.user?.id === loginUserId &&
+    res.json?.user?.name === 'Login Test' &&
+    res.json?.user?.icon === '' &&
+    Object.keys(res.json?.user ?? {}).sort().join(',') === 'icon,id,name' &&
+    !res.text.includes(PW.login) && !res.text.includes('login@example.com'));
+  record('login success Cache-Control no-store', (res.headers['cache-control'] ?? '').includes('no-store'));
+  const pairA = cookiePairOf(res);
+  const tokenA = cookieValueOf(pairA);
+  const attrsA = cookieAttrsOf(res);
+  record('login cookie (loopback HTTP): plain name, HttpOnly, SameSite=Lax, Path=/, no Secure/Domain, Max-Age=28800',
+    setCookieList(res).length === 1 &&
+    pairA.startsWith('allshare-session=') && !pairA.startsWith('__Host-') &&
+    hasAttr(attrsA, 'HttpOnly') && hasAttr(attrsA, 'SameSite') && attrsA.includes('SameSite=Lax') &&
+    attrsA.includes('Path=/') && !hasAttr(attrsA, 'Secure') && !hasAttr(attrsA, 'Domain') &&
+    attrsA.includes('Max-Age=28800'));
+  record('login token is base64url of 32 random bytes',
+    /^[A-Za-z0-9_-]{43}$/.test(tokenA) && Buffer.from(tokenA, 'base64url').length === 32);
+
+  // Rotation: logging in while holding cookie A issues a fresh token.
+  res = await login(base, creds, { cookie: pairA });
+  record('login with existing cookie -> 200', res.status === 200, `got ${res.status}`);
+  const pairB = cookiePairOf(res);
+  const tokenB = cookieValueOf(pairB);
+  record('rotation issues a distinct new token', tokenB.length === 43 && tokenB !== tokenA);
+
+  // A failed login must not revoke the existing session or issue a cookie.
+  res = await login(base, { email: 'login@example.com', password: PW.wrong }, { cookie: pairB });
+  record('failed login with existing cookie -> identical 401, no cookie',
+    res.status === 401 && JSON.stringify(res.json) === credFailBody && setCookieList(res).length === 0,
+    `got ${res.status}`);
+
+  await stopWorker();
+  let rows = d1Rows(tmp, 'SELECT token_hash, user_id, created_at, expires_at, last_used_at, revoked_at FROM sessions ORDER BY created_at');
+  const byHash = new Map(rows.map((r) => [r.token_hash, r]));
+  const rowA = byHash.get(sha256HexOfToken(tokenA));
+  const rowB = byHash.get(sha256HexOfToken(tokenB));
+  record('DB after rotation: exactly 2 sessions, stored as SHA-256 digests of the tokens',
+    rows.length === 2 && Boolean(rowA) && Boolean(rowB) &&
+    rows.every((r) => r.user_id === loginUserId && /^[0-9a-f]{64}$/.test(r.token_hash)));
+  record('DB after rotation: previous session revoked, new session active',
+    rowA?.revoked_at != null && rowB?.revoked_at == null);
+  record('DB after rotation: failed login kept the current session active (checked above)',
+    rowB?.revoked_at == null);
+  record('DB sessions: absolute expiry is created_at + 8h, last_used_at = created_at',
+    rows.every((r) => new Date(r.expires_at).getTime() - new Date(r.created_at).getTime() === 8 * 60 * 60 * 1000 &&
+      r.last_used_at === r.created_at));
+  const rowsJsonMid = JSON.stringify(rows);
+  record('DB sessions: raw tokens and passwords never stored',
+    ![tokenA, tokenB].some((t) => t && rowsJsonMid.includes(t)) &&
+    ALL_PASSWORDS.every((p) => !rowsJsonMid.includes(p)));
+
+  base = await startWorker(tmp);
+  console.log('ok worker restarted (login)');
+
+  // Logout: revokes, clears the cookie with the same attributes, always 204.
+  res = await logout(base, { cookie: pairB });
+  record('logout -> 204 empty body', res.status === 204 && res.text === '', `got ${res.status}`);
+  record('logout Cache-Control no-store', (res.headers['cache-control'] ?? '').includes('no-store'));
+  const clearPair = cookiePairOf(res);
+  const clearAttrs = cookieAttrsOf(res);
+  record('logout clearing cookie: same name/attrs, empty value, Max-Age=0, no Secure/Domain',
+    setCookieList(res).length === 1 &&
+    clearPair === 'allshare-session=' &&
+    hasAttr(clearAttrs, 'HttpOnly') && clearAttrs.includes('SameSite=Lax') &&
+    clearAttrs.includes('Path=/') && clearAttrs.includes('Max-Age=0') &&
+    !hasAttr(clearAttrs, 'Secure') && !hasAttr(clearAttrs, 'Domain'));
+  res = await logout(base, { cookie: pairB });
+  record('logout replay (same request) -> 204', res.status === 204 && res.text === '', `got ${res.status}`);
+  res = await logout(base, {});
+  record('logout without cookie -> 204', res.status === 204, `got ${res.status}`);
+
+  // Rejected logouts (CSRF guards) must not revoke the session.
+  res = await login(base, creds);
+  record('login again after logout -> 200', res.status === 200, `got ${res.status}`);
+  const pairC = cookiePairOf(res);
+  const tokenC = cookieValueOf(pairC);
+  record('post-logout login issues a distinct token', tokenC.length === 43 && tokenC !== tokenA && tokenC !== tokenB);
+  res = await logout(base, { cookie: pairC, origin: 'https://evil.example.com' });
+  record('logout evil Origin -> 403, no clearing cookie', res.status === 403 && setCookieList(res).length === 0, `got ${res.status}`);
+  res = await logout(base, { cookie: pairC, contentType: 'text/plain' });
+  record('logout text/plain -> 415', res.status === 415, `got ${res.status}`);
+
+  await stopWorker();
+  rows = d1Rows(tmp, 'SELECT token_hash, user_id, created_at, expires_at, last_used_at, revoked_at FROM sessions ORDER BY created_at');
+  const finalByHash = new Map(rows.map((r) => [r.token_hash, r]));
+  record('DB after rejected logouts: session C still active',
+    rows.length === 3 && finalByHash.get(sha256HexOfToken(tokenC))?.revoked_at == null);
+  record('DB after rejected logouts: sessions A and B remain revoked',
+    finalByHash.get(sha256HexOfToken(tokenA))?.revoked_at != null &&
+    finalByHash.get(sha256HexOfToken(tokenB))?.revoked_at != null);
+
+  base = await startWorker(tmp);
+  console.log('ok worker restarted again (login)');
+  res = await logout(base, { cookie: pairC });
+  record('logout session C -> 204', res.status === 204, `got ${res.status}`);
+
+  // Attempt limiting in D1: concurrent burst first (fresh email/IP), then
+  // per-email lockout, then cross-account spraying from one IP. Loops are
+  // bounded and tolerant of exactly when the lock engages (earlier core
+  // failures for the same email may already count).
+  const burstResults = await Promise.all(
+    Array.from({ length: 6 }, () => login(base, { email: 'burst@example.com', password: PW.wrong }, { ip: '203.0.113.20' })),
+  );
+  record('limiter: concurrent burst failures are all 401/429 with no cookie (no increment lost)',
+    burstResults.every((r) => (r.status === 401 || r.status === 429) && setCookieList(r).length === 0) &&
+    burstResults.some((r) => r.status === 401),
+    `statuses=${burstResults.map((r) => r.status).join('/')}`);
+  res = await login(base, { email: 'burst@example.com', password: PW.wrong }, { ip: '203.0.113.20' });
+  record('limiter: retry after concurrent burst -> 429 (recorded count reached the limit)',
+    res.status === 429 && res.json?.error?.code === 'TOO_MANY_ATTEMPTS', `got ${res.status}`);
+  let emailSaw401 = 0;
+  let emailSaw429 = false;
+  for (let i = 0; i < 6 && !emailSaw429; i += 1) {
+    const r = await login(base, { email: 'login@example.com', password: PW.wrong }, { ip: '203.0.113.10' });
+    if (r.status === 401) emailSaw401 += 1;
+    else if (r.status === 429) emailSaw429 = true;
+    else record(`limiter email loop attempt ${i} unexpected status`, false, `got ${r.status}`);
+  }
+  record('limiter: repeated failures for one email eventually -> 429', emailSaw429 && emailSaw401 >= 1,
+    `401s=${emailSaw401}`);
+  res = await login(base, creds, { ip: '203.0.113.10' });
+  record('limiter: correct password while email-locked -> 429 TOO_MANY_ATTEMPTS, no cookie',
+    res.status === 429 && res.json?.error?.code === 'TOO_MANY_ATTEMPTS' && setCookieList(res).length === 0,
+    `got ${res.status}`);
+
+  let spraySaw401 = 0;
+  let spraySaw429 = false;
+  for (let i = 0; i < 12 && !spraySaw429; i += 1) {
+    const r = await login(base, { email: `spray${i}@example.com`, password: PW.wrong }, { ip: '203.0.113.11' });
+    if (r.status === 401) spraySaw401 += 1;
+    else if (r.status === 429) spraySaw429 = true;
+    else record(`limiter spraying loop attempt ${i} unexpected status`, false, `got ${r.status}`);
+  }
+  record('limiter: failures across many accounts from one IP eventually -> 429', spraySaw429 && spraySaw401 >= 1,
+    `401s=${spraySaw401}`);
+
+  await stopWorker();
+
+  rows = d1Rows(tmp, 'SELECT token_hash, user_id, created_at, expires_at, last_used_at, revoked_at FROM sessions ORDER BY created_at');
+  const doneByHash = new Map(rows.map((r) => [r.token_hash, r]));
+  record('DB final: 3 sessions (A rotated out, B and C logged out), all revoked',
+    rows.length === 3 &&
+    [tokenA, tokenB, tokenC].every((t) => doneByHash.get(sha256HexOfToken(t))?.revoked_at != null));
+  const rowsJson = JSON.stringify(rows);
+  record('DB final: no raw token or password in session rows',
+    ![tokenA, tokenB, tokenC].some((t) => t && rowsJson.includes(t)) &&
+    ALL_PASSWORDS.every((p) => !rowsJson.includes(p)));
+
+  const attempts = d1Rows(tmp, 'SELECT subject_hash, failures, window_started_at, locked_until, updated_at FROM login_attempts');
+  const attemptsJson = JSON.stringify(attempts);
+  record('DB login_attempts: subjects stored only as SHA-256 hashes, no plaintext email/IP/password',
+    attempts.length >= 2 &&
+    attempts.every((r) => /^[0-9a-f]{64}$/.test(r.subject_hash)) &&
+    !attemptsJson.includes('login@example.com') && !attemptsJson.includes('burst@example.com') &&
+    !attemptsJson.includes('203.0.113.') &&
+    ALL_PASSWORDS.every((p) => !attemptsJson.includes(p)));
+  record('DB login_attempts: login email subject is locked',
+    attempts.some((r) => r.subject_hash === sha256HexOfText('email:login@example.com') && r.locked_until != null));
+  record('DB login_attempts: concurrent burst failures all counted (failures >= 5, locked)',
+    attempts.some((r) => r.subject_hash === sha256HexOfText('email:burst@example.com') &&
+      r.failures >= 5 && r.locked_until != null),
+    `rows=${attempts.length}`);
+}
+
 async function phaseOldSchema() {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-old-'));
   tmps.add(tmp);
@@ -429,6 +702,19 @@ async function phaseOldSchema() {
   expectRegister('old DB: new registration succeeds -> 201',
     await register(base, { user: 'Grace Test', email: 'grace@example.com', password: PW.grace, checkPassword: PW.grace }),
     201);
+  // Legacy case-variant rows have no credentials: normalized login must not
+  // match them, and a user registered on the old DB can log in normally.
+  let res = await login(base, { email: 'LEGACY@EXAMPLE.COM', password: PW.grace });
+  record('old DB: login to credential-less legacy case-variant row -> 401 INVALID_CREDENTIALS, no cookie',
+    res.status === 401 && res.json?.error?.code === 'INVALID_CREDENTIALS' && setCookieList(res).length === 0,
+    `got ${res.status}`);
+  res = await login(base, { email: 'alice@example.com', password: PW.grace });
+  record('old DB: login to seeded sample account -> 401 INVALID_CREDENTIALS',
+    res.status === 401 && res.json?.error?.code === 'INVALID_CREDENTIALS', `got ${res.status}`);
+  res = await login(base, { email: 'GRACE@EXAMPLE.COM', password: PW.grace });
+  record('old DB: registered user (uppercase email) login -> 200 with user id/name/icon',
+    res.status === 200 && res.json?.user?.name === 'Grace Test' && Number.isInteger(res.json?.user?.id),
+    `got ${res.status}`);
   await stopWorker();
 
   const after = d1Rows(tmp, 'SELECT email, (password_hash IS NOT NULL) AS has_pw FROM users ORDER BY id');
@@ -454,12 +740,47 @@ async function phaseProdOrigin() {
     await register(base, body, { origin: ORIGIN_LOCAL }), 403);
   expectRegister('ALLOWED_ORIGINS set: configured origin accepted -> 201',
     await register(base, body, { origin: 'https://web.example.com' }), 201);
+  let res = await login(base, { email: 'prod@example.com', password: PW.prod }, { origin: ORIGIN_LOCAL });
+  record('ALLOWED_ORIGINS set: login with localhost origin -> 403', res.status === 403, `got ${res.status}`);
+  res = await login(base, { email: 'PROD@EXAMPLE.COM', password: PW.prod }, { origin: 'https://web.example.com' });
+  record('ALLOWED_ORIGINS set: login with configured origin -> 200 user',
+    res.status === 200 && res.json?.user?.name === 'Prod Test' && typeof res.json?.user?.icon === 'string',
+    `got ${res.status}`);
+  // Public deployment config: even though this internal request URL is HTTP
+  // loopback (proxy-style), the cookie must use the __Host-/Secure profile.
+  const prodPair = cookiePairOf(res);
+  const prodToken = cookieValueOf(prodPair);
+  const prodAttrs = cookieAttrsOf(res);
+  record('ALLOWED_ORIGINS set: login cookie is __Host- with Secure/HttpOnly/SameSite=Lax/Path=/, no Domain',
+    setCookieList(res).length === 1 &&
+    prodPair.startsWith('__Host-allshare-session=') &&
+    prodAttrs.includes('Secure') && hasAttr(prodAttrs, 'HttpOnly') &&
+    prodAttrs.includes('SameSite=Lax') && prodAttrs.includes('Path=/') &&
+    !hasAttr(prodAttrs, 'Domain') && prodAttrs.includes('Max-Age=28800'));
+  record('ALLOWED_ORIGINS set: login token is base64url of 32 random bytes',
+    /^[A-Za-z0-9_-]{43}$/.test(prodToken) && Buffer.from(prodToken, 'base64url').length === 32);
+  res = await logout(base, { cookie: prodPair, origin: 'https://web.example.com' });
+  record('ALLOWED_ORIGINS set: logout with __Host- cookie -> 204', res.status === 204 && res.text === '', `got ${res.status}`);
+  const prodClearPair = cookiePairOf(res);
+  const prodClearAttrs = cookieAttrsOf(res);
+  record('ALLOWED_ORIGINS set: logout clearing cookie keeps __Host-/Secure attributes, Max-Age=0, no Domain',
+    setCookieList(res).length === 1 &&
+    prodClearPair === '__Host-allshare-session=' &&
+    prodClearAttrs.includes('Secure') && hasAttr(prodClearAttrs, 'HttpOnly') &&
+    prodClearAttrs.includes('SameSite=Lax') && prodClearAttrs.includes('Path=/') &&
+    prodClearAttrs.includes('Max-Age=0') && !hasAttr(prodClearAttrs, 'Domain'));
   await stopWorker();
+  const prodSessions = d1Rows(tmp, 'SELECT token_hash, revoked_at FROM sessions');
+  record('ALLOWED_ORIGINS set: DB session stored as digest and revoked by logout',
+    prodSessions.length === 1 &&
+    prodSessions[0]?.token_hash === sha256HexOfToken(prodToken) &&
+    prodSessions[0]?.revoked_at != null);
 }
 
 try {
   if (!existsSync(wrangler)) throw new Error(`wrangler not found: ${wrangler} (run bun install)`);
   await phaseFresh();
+  await phaseLoginLogout();
   await phaseOldSchema();
   await phaseProdOrigin();
 } catch (e) {
