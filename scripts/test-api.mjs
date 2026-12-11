@@ -226,6 +226,10 @@ const PW = {
   ivan: 'ivan-test-password-07',
   prod: 'prod-test-password-08',
   login: 'login-test-password-09',
+  me: 'me-test-password-10',
+  other: 'other-test-password-11',
+  idle: 'idle-test-password-12',
+  abs: 'abs-test-password-13',
   wrong: 'wrong-test-password-99',
 };
 const ALL_PASSWORDS = Object.values(PW);
@@ -465,7 +469,7 @@ async function phaseLoginLogout() {
   res = await request(base, { path: '/api/auth/logout' });
   record('GET /api/auth/logout -> 404', res.status === 404, `got ${res.status}`);
   res = await request(base, { path: '/api/auth/me' });
-  record('GET /api/auth/me not added in T05 -> 404', res.status === 404, `got ${res.status}`);
+  record('GET /api/auth/me unauthenticated -> 401', res.status === 401, `got ${res.status}`);
 
   const creds = { email: 'login@example.com', password: PW.login };
 
@@ -669,6 +673,123 @@ async function phaseLoginLogout() {
     `rows=${attempts.length}`);
 }
 
+// --- Current user / GET /api/auth/me (T06) -----------------------------------
+async function phaseCurrentUser() {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-me-'));
+  tmps.add(tmp);
+  runWrangler(['d1', 'migrations', 'apply', 'allshare-db', '--local', '--persist-to', tmp]);
+  const base = await startWorker(tmp);
+  console.log('ok worker ready (current user)');
+
+  const me = (p = '/api/auth/me', cookie) => request(base, {
+    path: p,
+    headers: cookie ? { Cookie: cookie } : {},
+  });
+  const noStore = (res) => (res.headers['cache-control'] ?? '').includes('no-store');
+  const sessionRows = (digest) => d1Rows(
+    tmp,
+    `SELECT user_id, expires_at, last_used_at, revoked_at FROM sessions WHERE token_hash = '${digest}'`,
+  );
+  const setSession = (digest, sql) => runWrangler(
+    ['d1', 'execute', 'allshare-db', '--local', '--persist-to', tmp, '--command',
+      `${sql} WHERE token_hash = '${digest}'`],
+  );
+
+  // Every auth failure is one identical 401 (no reason leaks), with no-store.
+  let res = await me();
+  const unauthorizedBody = JSON.stringify(res.json);
+  record('me unauthenticated -> 401, no-store, unified body',
+    res.status === 401 && noStore(res) &&
+    res.json?.error?.code === 'UNAUTHORIZED' && typeof res.json?.error?.message === 'string',
+    `got ${res.status}`);
+  res = await me('/api/auth/me/');
+  record('me trailing-slash alias unauthenticated -> identical 401',
+    res.status === 401 && JSON.stringify(res.json) === unauthorizedBody && noStore(res), `got ${res.status}`);
+  res = await me('/api/auth/me', 'allshare-session=not-a-token');
+  record('me malformed cookie -> identical 401',
+    res.status === 401 && JSON.stringify(res.json) === unauthorizedBody && noStore(res), `got ${res.status}`);
+  res = await me('/api/auth/me', `allshare-session=${'A'.repeat(43)}`);
+  record('me unknown valid-format token -> identical 401',
+    res.status === 401 && JSON.stringify(res.json) === unauthorizedBody && noStore(res), `got ${res.status}`);
+
+  res = await register(base, { user: 'Me Test', email: 'me@example.com', password: PW.me, checkPassword: PW.me });
+  expectRegister('me phase: register Me Test -> 201', res, 201);
+  const meUserId = res.json?.user?.id;
+  res = await login(base, { email: 'me@example.com', password: PW.me });
+  record('me phase: login -> 200', res.status === 200, `got ${res.status}`);
+  const pair = cookiePairOf(res);
+  const digest = sha256HexOfToken(cookieValueOf(pair));
+  const created = sessionRows(digest)[0];
+
+  res = await me('/api/auth/me', pair);
+  const selfBody = JSON.stringify(res.json);
+  record('me self -> 200 with draft shape (positive id/userName/iconUrl/userProfile), no-store',
+    res.status === 200 && noStore(res) &&
+    res.json?.user?.id === meUserId && Number.isSafeInteger(res.json?.user?.id) && res.json?.user?.id > 0 &&
+    res.json?.user?.userName === 'Me Test' &&
+    res.json?.user?.iconUrl === '' && res.json?.user?.userProfile === '' &&
+    Object.keys(res.json?.user ?? {}).sort().join(',') === 'iconUrl,id,userName,userProfile',
+    `got ${res.status}`);
+  res = await me('/api/auth/me/', pair);
+  record('me trailing-slash alias -> same 200 body', res.status === 200 && JSON.stringify(res.json) === selfBody, `got ${res.status}`);
+  const touched = sessionRows(digest)[0];
+  record('me DB: last_used_at refreshed, expires_at/revoked_at untouched',
+    new Date(touched?.last_used_at).getTime() > new Date(created?.last_used_at).getTime() &&
+    touched?.expires_at === created?.expires_at && touched?.revoked_at == null);
+
+  // Read-only endpoint: no Origin/CSRF guard, and no other user's data in body.
+  res = await request(base, { path: '/api/auth/me', headers: { Cookie: pair, Origin: 'https://evil.example.com' } });
+  record('me is read-only (Origin not checked)', res.status === 200 && JSON.stringify(res.json) === selfBody, `got ${res.status}`);
+  await register(base, { user: 'Other Test', email: 'other@example.com', password: PW.other, checkPassword: PW.other });
+  const otherLogin = await login(base, { email: 'other@example.com', password: PW.other });
+  res = await me('/api/auth/me', cookiePairOf(otherLogin));
+  record('me body is only the authenticated user (no cross-user leak)',
+    res.status === 200 && res.json?.user?.userName === 'Other Test' &&
+    res.json?.user?.id !== meUserId && !res.text.includes('Me Test'), `got ${res.status}`);
+
+  // Logout revokes the session; the same cookie is now one plain 401.
+  res = await logout(base, { cookie: pair });
+  record('me phase: logout -> 204', res.status === 204, `got ${res.status}`);
+  res = await me('/api/auth/me', pair);
+  record('me after logout -> identical 401, no-store',
+    res.status === 401 && JSON.stringify(res.json) === unauthorizedBody && noStore(res), `got ${res.status}`);
+  record('me after logout: session stays revoked', sessionRows(digest)[0]?.revoked_at != null);
+
+  // Idle expiry: only last_used_at is backdated; absolute deadline is still future.
+  await register(base, { user: 'Idle Test', email: 'idle@example.com', password: PW.idle, checkPassword: PW.idle });
+  const idleLogin = await login(base, { email: 'idle@example.com', password: PW.idle });
+  const idlePair = cookiePairOf(idleLogin);
+  const idleDigest = sha256HexOfToken(cookieValueOf(idlePair));
+  const idleBefore = sessionRows(idleDigest)[0];
+  const stale = new Date(Date.now() - 31 * 60 * 1000).toISOString();
+  setSession(idleDigest, `UPDATE sessions SET last_used_at = '${stale}'`);
+  res = await me('/api/auth/me', idlePair);
+  record('me idle-expired (>30m) -> identical 401, no-store',
+    res.status === 401 && JSON.stringify(res.json) === unauthorizedBody && noStore(res), `got ${res.status}`);
+  const idleAfter = sessionRows(idleDigest)[0];
+  record('me idle-expired: no revival (last_used_at unchanged, deadline/revocation untouched)',
+    idleAfter?.last_used_at === stale && idleAfter?.expires_at === idleBefore?.expires_at &&
+    idleAfter?.revoked_at == null);
+
+  // Absolute expiry at the boundary, under a concurrent burst: no revival either.
+  await register(base, { user: 'Abs Test', email: 'abs@example.com', password: PW.abs, checkPassword: PW.abs });
+  const absLogin = await login(base, { email: 'abs@example.com', password: PW.abs });
+  const absPair = cookiePairOf(absLogin);
+  const absDigest = sha256HexOfToken(cookieValueOf(absPair));
+  const absBefore = sessionRows(absDigest)[0];
+  const past = new Date(Date.now() - 1000).toISOString();
+  setSession(absDigest, `UPDATE sessions SET expires_at = '${past}'`);
+  const burst = await Promise.all([me('/api/auth/me', absPair), me('/api/auth/me', absPair), me('/api/auth/me', absPair)]);
+  record('me absolute-expired: parallel requests all -> identical 401, no-store',
+    burst.every((r) => r.status === 401 && JSON.stringify(r.json) === unauthorizedBody && noStore(r)),
+    `statuses=${burst.map((r) => r.status).join('/')}`);
+  const absAfter = sessionRows(absDigest)[0];
+  record('me absolute-expired: no revival under concurrency (last_used_at unchanged)',
+    absAfter?.last_used_at === absBefore?.last_used_at &&
+    absAfter?.expires_at === past && absAfter?.revoked_at == null);
+  await stopWorker();
+}
+
 async function phaseOldSchema() {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-old-'));
   tmps.add(tmp);
@@ -781,6 +902,7 @@ try {
   if (!existsSync(wrangler)) throw new Error(`wrangler not found: ${wrangler} (run bun install)`);
   await phaseFresh();
   await phaseLoginLogout();
+  await phaseCurrentUser();
   await phaseOldSchema();
   await phaseProdOrigin();
 } catch (e) {
