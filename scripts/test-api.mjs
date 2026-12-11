@@ -230,6 +230,8 @@ const PW = {
   other: 'other-test-password-11',
   idle: 'idle-test-password-12',
   abs: 'abs-test-password-13',
+  repoOwner: 'repo-owner-password-14',
+  repoOther: 'repo-other-password-15',
   wrong: 'wrong-test-password-99',
 };
 const ALL_PASSWORDS = Object.values(PW);
@@ -898,11 +900,264 @@ async function phaseProdOrigin() {
     prodSessions[0]?.revoked_at != null);
 }
 
+// --- Repository creation (T09) ----------------------------------------------
+async function phaseRepositoryCreate() {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-repo-'));
+  tmps.add(tmp);
+  runWrangler(['d1', 'migrations', 'apply', 'allshare-db', '--local', '--persist-to', tmp]);
+  let base = await startWorker(tmp);
+  console.log('ok worker ready (repository create)');
+
+  const repo = (body, opts = {}) => request(base, {
+    method: 'POST',
+    path: '/api/repositories',
+    headers: {
+      ...(opts.origin === null ? {} : { Origin: opts.origin ?? ORIGIN_LOCAL }),
+      ...(opts.contentType === null ? {} : { 'Content-Type': opts.contentType ?? 'application/json' }),
+      ...(opts.omitKey ? {} : { 'Idempotency-Key': opts.key ?? randomUUID() }),
+      ...(opts.cookie ? { Cookie: opts.cookie } : {}),
+    },
+    body: opts.rawBody ?? JSON.stringify(body),
+  });
+  const expectRepo = (name, res, status, code) => {
+    let ok = res.status === status;
+    if (code !== undefined) ok = ok && res.json?.error?.code === code;
+    record(name, ok, `expected ${status}${code ? `/${code}` : ''}, got ${res.status}`);
+    return res;
+  };
+
+  // Authenticated actor comes from the session cookie.
+  let res = await register(base, { user: 'Repo Owner', email: 'repo-owner@example.com', password: PW.repoOwner, checkPassword: PW.repoOwner });
+  expectRegister('repo phase: register owner -> 201', res, 201);
+  const ownerId = res.json?.user?.id;
+  res = await login(base, { email: 'repo-owner@example.com', password: PW.repoOwner });
+  record('repo phase: owner login -> 200', res.status === 200, `got ${res.status}`);
+  const ownerPair = cookiePairOf(res);
+
+  res = await register(base, { user: 'Repo Other', email: 'repo-other@example.com', password: PW.repoOther, checkPassword: PW.repoOther });
+  expectRegister('repo phase: register other -> 201', res, 201);
+  const otherId = res.json?.user?.id;
+  res = await login(base, { email: 'repo-other@example.com', password: PW.repoOther });
+  record('repo phase: other login -> 200', res.status === 200, `got ${res.status}`);
+  const otherPair = cookiePairOf(res);
+
+  // Auth / CSRF / body guards (same rules as the existing cookie routes).
+  const minimal = { name: 'Guard Repo', description: 'guard' };
+  expectRepo('create unauthenticated -> 401 UNAUTHORIZED',
+    await repo(minimal), 401, 'UNAUTHORIZED');
+  expectRepo('create evil Origin -> 403',
+    await repo(minimal, { cookie: ownerPair, origin: 'https://evil.example.com' }), 403, 'ORIGIN_NOT_ALLOWED');
+  expectRepo('create missing Origin -> 403',
+    await repo(minimal, { cookie: ownerPair, origin: null }), 403, 'ORIGIN_NOT_ALLOWED');
+  expectRepo('create text/plain -> 415',
+    await repo(minimal, { cookie: ownerPair, contentType: 'text/plain' }), 415, 'UNSUPPORTED_MEDIA_TYPE');
+  expectRepo('create oversized body -> 413',
+    await repo(minimal, { cookie: ownerPair, rawBody: JSON.stringify({ ...minimal, pad: 'x'.repeat(9000) }) }), 413, 'PAYLOAD_TOO_LARGE');
+  expectRepo('create missing Idempotency-Key -> 400',
+    await repo(minimal, { cookie: ownerPair, omitKey: true }), 400, 'INVALID_IDEMPOTENCY_KEY');
+  expectRepo('create malformed Idempotency-Key -> 400',
+    await repo(minimal, { cookie: ownerPair, key: 'not-a-uuid' }), 400, 'INVALID_IDEMPOTENCY_KEY');
+
+  for (const [name, body] of [
+    ['blank name -> 400', { name: '   ', description: '' }],
+    ['name not string -> 400', { name: 1, description: '' }],
+    ['name too long (101) -> 400', { name: 'n'.repeat(101), description: '' }],
+    ['description not string -> 400', { name: 'Desc Guard', description: 1 }],
+    ['description too long (501) -> 400', { name: 'Desc Guard', description: 'd'.repeat(501) }],
+    ['isAllowed not boolean/null -> 400', { name: 'Flag Guard', description: '', isAllowed: 'yes' }],
+  ]) {
+    expectRepo(`create ${name}`, await repo(body, { cookie: ownerPair }), 400, 'INVALID_INPUT');
+  }
+
+  // Private by default: isAllowed omitted. Replay is normalized (trimmed).
+  const keyA = randomUUID();
+  const bodyA = { name: 'Private Repo', description: 'private one' };
+  res = await repo(bodyA, { cookie: ownerPair, key: keyA });
+  expectRepo('create private (isAllowed omitted) -> 201', res, 201);
+  const repoA = res.json;
+  record('create response shape (id/rootDirectoryId/name/description only)',
+    Number.isSafeInteger(repoA?.id) && repoA.id > 0 &&
+    Number.isSafeInteger(repoA?.rootDirectoryId) && repoA.rootDirectoryId > 0 &&
+    repoA?.name === 'Private Repo' && repoA?.description === 'private one' &&
+    Object.keys(repoA ?? {}).sort().join(',') === 'description,id,name,rootDirectoryId');
+  res = await repo(bodyA, { cookie: ownerPair, key: keyA });
+  record('replay same key + same content -> 201 identical body',
+    res.status === 201 && JSON.stringify(res.json) === JSON.stringify(repoA), `got ${res.status}`);
+  res = await repo({ name: '  Private Repo  ', description: ' private one ' }, { cookie: ownerPair, key: keyA });
+  record('replay normalized content (trimmed) -> 201 identical body',
+    res.status === 201 && JSON.stringify(res.json) === JSON.stringify(repoA), `got ${res.status}`);
+  expectRepo('same key + different name -> 409',
+    await repo({ ...bodyA, name: 'Private Repo Two' }, { cookie: ownerPair, key: keyA }), 409, 'IDEMPOTENCY_KEY_REUSED');
+  expectRepo('same key + different isAllowed -> 409',
+    await repo({ ...bodyA, isAllowed: true }, { cookie: ownerPair, key: keyA }), 409, 'IDEMPOTENCY_KEY_REUSED');
+
+  // Public and explicit null (null = private default).
+  res = await repo({ name: 'Public Repo', description: 'public one', isAllowed: true }, { cookie: ownerPair });
+  expectRepo('create public (isAllowed true) -> 201', res, 201);
+  const repoPublic = res.json;
+  res = await repo({ name: 'Null Repo', description: 'null flag', isAllowed: null }, { cookie: ownerPair });
+  expectRepo('create isAllowed null -> 201 (private)', res, 201);
+
+  // Different actor, same key: separate request.
+  res = await repo({ name: 'Other Actor Repo', description: 'other' }, { cookie: otherPair, key: keyA });
+  expectRepo('same key from another actor -> 201', res, 201);
+  const repoOther = res.json;
+  record('same key from another actor creates a different repository',
+    repoOther?.id !== repoA?.id && repoOther?.rootDirectoryId !== repoA?.rootDirectoryId);
+
+  // Concurrency: same key + same content -> both see one success.
+  const keyRace = randomUUID();
+  const raceBody = { name: 'Race Same', description: 'race' };
+  const [r1, r2] = await Promise.all([
+    repo(raceBody, { cookie: ownerPair, key: keyRace }),
+    repo(raceBody, { cookie: ownerPair, key: keyRace }),
+  ]);
+  record('concurrent same key + same content -> both 201 with identical body',
+    r1.status === 201 && r2.status === 201 && JSON.stringify(r1.json) === JSON.stringify(r2.json) && Number.isSafeInteger(r1.json?.id),
+    `got ${r1.status}/${r2.status}`);
+
+  // Concurrency: same key + different content -> exactly one winner.
+  const keyClash = randomUUID();
+  const [c1, c2] = await Promise.all([
+    repo({ name: 'Clash One', description: '' }, { cookie: ownerPair, key: keyClash }),
+    repo({ name: 'Clash Two', description: '' }, { cookie: ownerPair, key: keyClash }),
+  ]);
+  const clashStatuses = [c1.status, c2.status].sort((a, b) => a - b);
+  record('concurrent same key + different content -> one 201, one 409',
+    clashStatuses[0] === 201 && clashStatuses[1] === 409, `got ${clashStatuses.join('/')}`);
+  record('concurrent clash loser reports IDEMPOTENCY_KEY_REUSED',
+    [c1, c2].some((r) => r.status === 409 && r.json?.error?.code === 'IDEMPOTENCY_KEY_REUSED'));
+
+  await stopWorker();
+
+  // --- DB assertions ---------------------------------------------------------
+  const repos = d1Rows(tmp, 'SELECT id, owner_id, name, description FROM repositories ORDER BY id');
+  const members = d1Rows(tmp, 'SELECT id, repository_id, user_id FROM members');
+  const roles = d1Rows(tmp, 'SELECT id, repository_id, name, priority FROM roles ORDER BY repository_id, priority');
+  const memberRoles = d1Rows(tmp, 'SELECT member_id, role_id FROM member_roles');
+  const dirs = d1Rows(tmp, 'SELECT id, repository_id, parent_id, name FROM directories');
+  const rolePerms = d1Rows(tmp, `
+    SELECT rp.role_id, rp.permission_id, rp.is_allowed, r.name AS role_name, p.key AS permission_key
+    FROM role_permissions rp JOIN roles r ON r.id = rp.role_id JOIN permissions p ON p.id = rp.permission_id`);
+  const requests = d1Rows(tmp, 'SELECT user_id, idempotency_key, repository_id, name, description, is_allowed FROM repository_create_requests');
+  const expectedRepos = 6;
+  record('DB repo: one repository per successful request (losers left none)',
+    repos.length === expectedRepos && new Set(repos.map((r) => r.id)).size === expectedRepos,
+    `got ${repos.length}`);
+  record('DB repo: owner_id is the session actor for every repository',
+    repos.every((r) => r.owner_id === ownerId || r.owner_id === otherId) &&
+    repos.filter((r) => r.owner_id === ownerId).length === expectedRepos - 1 &&
+    repos.filter((r) => r.owner_id === otherId).length === 1);
+  const repoCols = d1Rows(tmp, "SELECT name FROM pragma_table_info('repositories')").map((r) => r.name);
+  record('DB repo: no separate public flag column (public = default view permission)',
+    !['is_allowed', 'is_public', 'public', 'access_level'].some((c) => repoCols.includes(c)));
+
+  record('DB members: exactly one owner membership per repository',
+    members.length === expectedRepos &&
+    repos.every((r) => members.filter((m) => m.repository_id === r.id).length === 1 &&
+      members.find((m) => m.repository_id === r.id)?.user_id === r.owner_id));
+  record('DB roles: owner/default/GUEST created once per repository with distinct priorities',
+    roles.length === expectedRepos * 3 &&
+    repos.every((r) => {
+      const own = roles.filter((x) => x.repository_id === r.id);
+      return own.length === 3 &&
+        ['owner', 'default', 'GUEST'].every((n) => own.filter((x) => x.name === n).length === 1) &&
+        new Set(own.map((x) => x.priority)).size === 3;
+    }));
+  record('DB member_roles: owner member holds only the owner role of its repository',
+    memberRoles.length === expectedRepos &&
+    repos.every((r) => {
+      const member = members.find((m) => m.repository_id === r.id);
+      const ownerRole = roles.find((x) => x.repository_id === r.id && x.name === 'owner');
+      const held = memberRoles.filter((mr) => mr.member_id === member?.id);
+      return held.length === 1 && held[0]?.role_id === ownerRole?.id;
+    }));
+  record('DB directories: exactly one root per repository (parent_id NULL)',
+    dirs.length === expectedRepos &&
+    repos.every((r) => {
+      const own = dirs.filter((d) => d.repository_id === r.id);
+      return own.length === 1 && own[0]?.parent_id === null;
+    }));
+  const rootDup = d1Rows(tmp, 'SELECT repository_id, COUNT(*) AS n FROM directories WHERE parent_id IS NULL GROUP BY repository_id HAVING n > 1');
+  record('DB directories: root uniqueness is enforced per repository', rootDup.length === 0);
+  record('DB role_permissions: explicit view row for default and GUEST in every repository',
+    rolePerms.length === expectedRepos * 2 &&
+    repos.every((r) => {
+      const roleIds = roles.filter((x) => x.repository_id === r.id).map((x) => x.id);
+      const own = rolePerms.filter((p) => roleIds.includes(p.role_id));
+      return own.length === 2 && own.every((p) => p.permission_key === 'view') &&
+        own.some((p) => p.role_name === 'default') && own.some((p) => p.role_name === 'GUEST');
+    }));
+  record('DB role_permissions: only the public repository has default view allowed',
+    rolePerms.filter((p) => p.role_name === 'default' && p.is_allowed === 1).length === 1 &&
+    rolePerms.filter((p) => p.role_name === 'default' && p.is_allowed === 1)[0]?.role_id ===
+      roles.find((x) => x.repository_id === repoPublic?.id && x.name === 'default')?.id &&
+    repos.filter((r) => r.id !== repoPublic?.id).every((r) => {
+      const def = roles.find((x) => x.repository_id === r.id && x.name === 'default');
+      return rolePerms.find((p) => p.role_id === def?.id)?.is_allowed === 0;
+    }));
+  record('DB role_permissions: GUEST view is explicitly denied initially (handed to T32)',
+    rolePerms.filter((p) => p.role_name === 'GUEST').every((p) => p.is_allowed === 0));
+  record('DB requests: one per-user idempotency record per created repository',
+    requests.length === expectedRepos &&
+    new Set(requests.map((r) => r.repository_id)).size === expectedRepos &&
+    new Set(requests.map((r) => `${r.user_id}:${r.idempotency_key}`)).size === expectedRepos);
+  record('DB requests: same key is stored separately per actor',
+    requests.filter((r) => r.idempotency_key === keyA).length === 2 &&
+    requests.filter((r) => r.idempotency_key === keyA).every((r) => r.repository_id === repoA.id || r.repository_id === repoOther.id));
+  record('DB requests: normalized snapshot matches the created repository',
+    requests.every((r) => repos.find((x) => x.id === r.repository_id)?.name === r.name));
+
+  const fkRepo = d1Rows(tmp, "SELECT \"table\" AS tbl, \"from\" AS col FROM pragma_foreign_key_list('repositories')");
+  record('DB FK: repositories.owner_id references users',
+    fkRepo.some((f) => f.tbl === 'users' && f.col === 'owner_id'));
+  const fkDirs = d1Rows(tmp, "SELECT \"table\" AS tbl, \"from\" AS col FROM pragma_foreign_key_list('directories')");
+  record('DB FK: directories parent reference is same-repository (composite)',
+    fkDirs.some((f) => f.tbl === 'directories') &&
+    fkDirs.filter((f) => f.tbl === 'directories').length === 2);
+  const rootIdx = d1Rows(tmp, "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='directories' AND sql LIKE '%parent_id IS NULL%'");
+  record('DB: partial unique index backs one root per repository', rootIdx.length === 1 && /unique/i.test(rootIdx[0]?.sql ?? ''));
+  const roleUniqueCols = d1Rows(tmp, `
+    SELECT il.name AS index_name, ii.name AS column_name
+    FROM pragma_index_list('roles') il JOIN pragma_index_info(il.name) ii
+    WHERE il."unique" = 1`);
+  record('DB: unique role priority per repository is enforced',
+    [...new Set(roleUniqueCols.map((r) => r.index_name))].some((idx) => {
+      const cols = roleUniqueCols.filter((r) => r.index_name === idx).map((r) => r.column_name);
+      return cols.length === 2 && cols.includes('repository_id') && cols.includes('priority');
+    }));
+
+  // Mid-batch failure: the whole D1 batch must roll back, not leave rows.
+  const countsBefore = {
+    repos: repos.length, members: members.length, roles: roles.length,
+    memberRoles: memberRoles.length, dirs: dirs.length, rolePerms: rolePerms.length, requests: requests.length,
+  };
+  runWrangler(['d1', 'execute', 'allshare-db', '--local', '--persist-to', tmp, '--command',
+    "CREATE TRIGGER force_directory_failure BEFORE INSERT ON directories BEGIN SELECT RAISE(ABORT, 'forced'); END"]);
+  base = await startWorker(tmp);
+  const failKey = randomUUID();
+  res = await repo({ name: 'Rollback Repo', description: '' }, { cookie: ownerPair, key: failKey });
+  expectRepo('create with mid-batch failure -> 500 INTERNAL_ERROR', res, 500, 'INTERNAL_ERROR');
+  await stopWorker();
+  const count = (sql) => d1Rows(tmp, sql)[0]?.n;
+  record('DB: failed create rolled back every row (no partial repository)',
+    count('SELECT COUNT(*) AS n FROM repositories') === countsBefore.repos &&
+    count('SELECT COUNT(*) AS n FROM members') === countsBefore.members &&
+    count('SELECT COUNT(*) AS n FROM roles') === countsBefore.roles &&
+    count('SELECT COUNT(*) AS n FROM member_roles') === countsBefore.memberRoles &&
+    count('SELECT COUNT(*) AS n FROM directories') === countsBefore.dirs &&
+    count('SELECT COUNT(*) AS n FROM role_permissions') === countsBefore.rolePerms &&
+    count('SELECT COUNT(*) AS n FROM repository_create_requests') === countsBefore.requests &&
+    d1Rows(tmp, `SELECT COUNT(*) AS n FROM repository_create_requests WHERE idempotency_key = '${failKey}'`)[0]?.n === 0);
+  runWrangler(['d1', 'execute', 'allshare-db', '--local', '--persist-to', tmp, '--command', 'DROP TRIGGER force_directory_failure']);
+}
+
 try {
   if (!existsSync(wrangler)) throw new Error(`wrangler not found: ${wrangler} (run bun install)`);
   await phaseFresh();
   await phaseLoginLogout();
   await phaseCurrentUser();
+  await phaseRepositoryCreate();
   await phaseOldSchema();
   await phaseProdOrigin();
 } catch (e) {
