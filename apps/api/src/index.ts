@@ -25,6 +25,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/
 const SESSION_COOKIE_NAME = 'allshare-session'
 const SESSION_ABSOLUTE_MS = 8 * 60 * 60 * 1000
+const SESSION_IDLE_MS = 30 * 60 * 1000
 const TOKEN_BYTES = 32
 // Same-format dummy Argon2id hash (zero salt/hash): unknown or credential-less
 // accounts pay the same verification cost as a wrong password, so the login
@@ -564,6 +565,58 @@ app.post('/api/auth/logout', async (c) => {
   deleteCookie(c, SESSION_COOKIE_NAME, sessionCookieOptions(c))
   return c.body(null, 204)
 })
+
+// T06: current user. Read-only, so no Origin/CSRF guard. Every failure returns
+// the same 401 body (missing, malformed, unknown, revoked and both expiries are
+// indistinguishable) and no-store, on success and failure alike.
+type SessionUserRow = { user_id: number }
+type MeUserRow = { id: number; name: string }
+
+async function currentUser(c: Ctx): Promise<Response> {
+  c.header('Cache-Control', 'no-store')
+  const unauthorized = () => error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+
+  const token = readSessionToken(c)
+  if (!token) return unauthorized()
+  const tokenHash = await hashSessionToken(token)
+  if (!tokenHash) return unauthorized()
+
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+  const idleCutoff = new Date(nowMs - SESSION_IDLE_MS).toISOString()
+
+  // One statement at a single request time: revocation, absolute expiry and
+  // idle expiry are checked against the stored row while last_used_at is
+  // refreshed, so a session already expired at the boundary or concurrently
+  // cannot be revived. max() stops a slower request with an older clock value
+  // from moving last_used_at backwards.
+  const session = await c.env.DB.prepare(
+    'UPDATE sessions SET last_used_at = max(last_used_at, ?) ' +
+    'WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ? AND last_used_at > ? ' +
+    'RETURNING user_id',
+  ).bind(nowIso, tokenHash, nowIso, idleCutoff).first<SessionUserRow>()
+  if (!session) return unauthorized()
+
+  const id = Number(session.user_id)
+  if (!Number.isSafeInteger(id) || id <= 0) return unauthorized()
+
+  const user = await c.env.DB.prepare('SELECT id, name FROM users WHERE id = ?')
+    .bind(id).first<MeUserRow>()
+  if (!user) return unauthorized()
+
+  // The users table has no icon/profile columns yet; the existing empty-string
+  // convention from register/login responses applies until those columns exist.
+  return c.json({
+    user: { id, userName: user.name, iconUrl: '', userProfile: '' },
+  }, 200)
+}
+
+// Hono's default strict routing does not equate /api/auth/me and /api/auth/me/.
+// The draft writes the trailing-slash form; register both explicitly so the
+// shorthand implementation path and the draft path both work without relaxing
+// strict routing for the rest of the API.
+app.get('/api/auth/me', currentUser)
+app.get('/api/auth/me/', currentUser)
 
 app.notFound((c) => {
   return c.json({ error: { code: 'NOT_FOUND', message: 'Not found' } }, 404)
