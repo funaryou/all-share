@@ -1152,12 +1152,39 @@ async function phaseRepositoryCreate() {
   runWrangler(['d1', 'execute', 'allshare-db', '--local', '--persist-to', tmp, '--command', 'DROP TRIGGER force_directory_failure']);
 }
 
+// --- Access-control DB invariants (T10) -------------------------------------
+async function phaseAccessControlDb() {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-authz-'));
+  tmps.add(tmp);
+  runWrangler(['d1', 'migrations', 'apply', 'allshare-db', '--local', '--persist-to', tmp]);
+  const sql = (q) => runWrangler(['d1', 'execute', 'allshare-db', '--local', '--persist-to', tmp, '--command', q]);
+  sql("INSERT INTO users (name, email) VALUES ('Authz One', 'authz-one@example.com'), ('Authz Two', 'authz-two@example.com')");
+  sql("INSERT INTO repositories (owner_id, name) SELECT id, 'authz-one' FROM users WHERE email = 'authz-one@example.com'");
+  sql("INSERT INTO repositories (owner_id, name) SELECT id, 'authz-two' FROM users WHERE email = 'authz-two@example.com'");
+  sql("INSERT INTO roles (repository_id, name, priority) SELECT id, 'default', 0 FROM repositories");
+  let duplicateRejected = false;
+  try {
+    sql("INSERT INTO roles (repository_id, name, priority) SELECT id, 'other', 0 FROM repositories WHERE name = 'authz-one'");
+  } catch {
+    duplicateRejected = true;
+  }
+  record('DB roles: duplicate priority in one repository is rejected', duplicateRejected);
+  let crossRepoAllowed = true;
+  try {
+    sql("INSERT INTO roles (repository_id, name, priority) SELECT id, 'editor', 50 FROM repositories");
+  } catch {
+    crossRepoAllowed = false;
+  }
+  record('DB roles: the same priority is allowed in different repositories', crossRepoAllowed);
+}
+
 try {
   if (!existsSync(wrangler)) throw new Error(`wrangler not found: ${wrangler} (run bun install)`);
   await phaseFresh();
   await phaseLoginLogout();
   await phaseCurrentUser();
   await phaseRepositoryCreate();
+  await phaseAccessControlDb();
   await phaseOldSchema();
   await phaseProdOrigin();
 } catch (e) {

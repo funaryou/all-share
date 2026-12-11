@@ -63,6 +63,15 @@ API 草案に反映したパスと型の修正です。
 - エラーは共通形式で、`400 INVALID_IDEMPOTENCY_KEY`、`400 INVALID_INPUT`、`401 UNAUTHORIZED`、`403 ORIGIN_NOT_ALLOWED`、`409 IDEMPOTENCY_KEY_REUSED`、`413 PAYLOAD_TOO_LARGE`、`415 UNSUPPORTED_MEDIA_TYPE`、`500 INTERNAL_ERROR` です。
 - スキーマ制約: `roles` は同一リポジトリ内で `priority` と `name` が一意、`directories` はリポジトリ内のルート（`parent_id IS NULL`）が一意で、複合外部キーにより親も同一リポジトリに限定されます。`member_roles` はトリガで member と role の同一リポジトリを強制します。
 
+## 権限判定（T10 実装済み）
+
+- 中核は `apps/api/src/authz.ts` の純粋関数です。DB からの行取得は呼び出し側が行い、T11 以降の取得・設定 API が利用します。
+- 評価順は 投稿 → 所属フォルダ → 祖先フォルダ → リポジトリ設定 です（[整理メモ](../../doc/materials/memo/api-design-pending-decisions.md) 詳細1 の採用済み階層）。各場所でメンバーロールを `priority` 昇順（小さいほど強い）に評価し、行が存在すれば `is_allowed` の真偽で確定します。行がなければ次のロールへ、その場所に誰の明示設定もなければ次の場所へ進みます。
+- メンバーロールのすべての場所に明示設定がなければ、同じ場所順で `default` ロールを評価します。どこにも行がなければ拒否です。
+- `owner` は `repositories.owner_id` で識別し、拒否行で締め出しません。T09 は owner ロールに権限行を作らないため、この保護は閲覧を含む owner のリポジトリ操作全体に適用します。
+- 同一リポジトリ内の `roles.priority` 重複は DB の一意制約が拒否し、別リポジトリでは同じ値を使えます。重複が万一入っても id 順で決定的に評価します。
+- 検証は `bun run test:authz`（純粋関数のケース）と `bun run test:api`（DB 制約）です。フォルダ・投稿の個別権限テーブル（`directory_access_roles` 等）は対象テーブルが揃う T20 で追加するため、現時点では場所の配列として関数に渡す構成だけを実装しています。
+
 ## 不足している機能とタスク対応
 
 | 不足している機能 | 対応タスク |
@@ -84,6 +93,7 @@ API 草案に反映したパスと型の修正です。
 - T04 で決定済み: サーバー管理セッション（DB のダイジェスト管理）+ Cookie 方式の準備、Argon2id 保存、登録の実装パス・検証・エラー、Web と API は T07 で同一オリジン `/api` リバースプロキシ接続。フォルダ優先とページ上限は T13 で決定します。
 - T06 で決定済み: 現在ユーザーの実装パス（`/api/auth/me` と草案の `/api/auth/me/` のみ）、本人のみの応答項目、未設定値の空文字列、認証失敗の統一 `401` と `no-store`、1文の UPDATE による期限判定と `last_used_at` 更新。登録・ログイン応答との表記統一は未確定のままです。
 - T09 で決定済み: `POST /api/repositories` の実装パス、UUID の `Idempotency-Key`（actor 別に一意）、`isAllowed` の未指定または `null` は非公開、公開は `default` の `view` 許可、`GUEST` の初期拒否、owner/default/GUEST/ルートの一体作成。再送記録の保持期間と掃除は未確定です。
+- T10 で決定済み: 権限判定の評価順（投稿 → フォルダ階層 → リポジトリ）、場所ごとの priority 昇順評価と最初の明示行での確定、未定義時の `default` 評価、どこにもなければ拒否、`owner_id` による owner 保護。フォルダ・投稿の個別権限の保存形式は T20 で決定します。
 - 公開配信・本番運用条件は未確定です: 本番の実 Web Origin と `ALLOWED_ORIGINS` の値、Cloudflare のプランと CPU 予算（Argon2id 19MiB が収まるか未検証）、登録 `Idempotency-Key` の保持期間と掃除を含みます。Cookie の開発用 HTTP 例外の分離方法とログイン試行の制限は T05 で決定しました（上記）。
 - 保存先と環境変数の既定値、分割転送の初期採用は T25 で、引用の権限と引用元削除時の扱いは T29 で決定します。
 - GUESTリンクの対象範囲、ログインと受諾の要否、期限の既定値は T32 で、元の親がない場合の復元は T34 で、一括操作の部分成功と最大件数は T38 で決定します。
