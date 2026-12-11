@@ -43,11 +43,13 @@ API 草案に反映したパスと型の修正です。
 - 登録の検証: `Origin` は必須で、デプロイ設定 `ALLOWED_ORIGINS`（カンマ区切り）がある場合はその一覧のみ、未設定時はローカル初期値 `http://127.0.0.1:3000` と `http://localhost:3000` のみ許可します。リクエスト先ホストや `X-Forwarded-Host` からは決めません。本番では実 Web Origin を `ALLOWED_ORIGINS` に設定します（ローカル初期値と混同しません）。`Content-Type: application/json`（文字コード指定可）必須、JSON 本文は 8192 バイト以下、`Idempotency-Key` は UUID 必須です。メールはトリム後に小文字正規化し形式・長さ（254 文字以下）を検証、名前はトリム後 1〜64 文字、パスワードはトリムも変換もせず 15〜128 文字（暫定値）とし、`checkPassword` との完全一致を検証します。SQL はバインドのみで、資格情報をログや応答に含めません。
 - 登録のエラー: `{ "error": { "code": "...", "message": "..." } }` 形式です。入力不正・形式・長さは `400 INVALID_INPUT`、確認パスワード不一致は `400 PASSWORD_MISMATCH`、`Idempotency-Key` 不正は `400 INVALID_IDEMPOTENCY_KEY`、許可外・欠落 `Origin` は `403 ORIGIN_NOT_ALLOWED`、本文超過は `413 PAYLOAD_TOO_LARGE`、`Content-Type` 不一致は `415 UNSUPPORTED_MEDIA_TYPE`、正規化メール重複（資格情報のない既存サンプルユーザーのメールを含む、大小違い含む）は `409 EMAIL_ALREADY_REGISTERED`、同一キーで内容が異なる再送は `409 IDEMPOTENCY_KEY_REUSED`、想定外は `500 INTERNAL_ERROR`（詳細を返しません）。同一キー・同一内容の再送は元の `201` と同一の `user` を返します。再送照合は登録時の名前スナップショット・正規化メールと既存の遅いハッシュへの検証で行い、パスワードの高速ダイジェストは保存しません。
 - パスワード保存: Argon2id（OWASP Password Storage Cheat Sheet の最小構成 `m=19456` KiB=19 MiB、`t=2`、`p=1`、ランダム salt 16 バイト、`dkLen=32`）を `@noble/hashes/argon2.js` の `argon2idAsync` で計算し、パラメータ付きの自己記述文字列で `users.password_hash` に保存します。ハッシュ・検証は `apps/api/src/password.ts` に小さくまとめ、T05 ログインで再利用します。ローカル（`wrangler dev --local`）では動作確認済みです。Cloudflare Workers の公開環境検証は未実施です（CPU 時間は Free 10ms / Paid 既定 30 秒、メモリ 128MB。19MiB の Argon2id が予算に収まるかは公開配信時のプラン・CPU 予算で確認が必要です）。
-- セッションの準備（T04 は発行しません）: D1 `sessions` テーブルだけを用意します（`token_hash` は不透明トークンの SHA-256 ダイジェストを主キー、`user_id` 外部キー、`created_at`、`expires_at`、`last_used_at`、`revoked_at`）。T05 では Cookie を発行します。本番 Cookie は `Secure` + `HttpOnly` + `SameSite=Lax` + `Path=/`（詳細6の `__Host-` 接頭辞案と整合）。開発用 HTTP の例外は本番設定と分離して T05 で決めます。期限は詳細6の提案どおり絶対 8 時間・無操作 30 分を暫定値として T05/T06 が引き継ぎます。Web は T07 で同一オリジンの `/api` リバースプロキシを前提とし、T04 では Web を変更しません。
+- セッション（T04 で準備、T05 で発行）: D1 `sessions` テーブルを用います（`token_hash` は不透明トークンの SHA-256 ダイジェストを主キー、`user_id` 外部キー、`created_at`、`expires_at`、`last_used_at`、`revoked_at`）。トークンは暗号乱数 32 バイトを base64url（43 文字）で表し、DB には生バイトの SHA-256（hex）のみを保存します（Web Crypto と Hono cookie helper を使用、`node:crypto` 互換フラグは使いません）。絶対期限は作成から 8 時間（`expires_at = created_at + 8時間`、`last_used_at` は作成時は `created_at` と同値）とし、無操作 30 分の判定は T06 が `last_used_at` で引き継ぎます。Cookie は本番では `__Host-allshare-session`（`Secure` + `HttpOnly` + `SameSite=Lax` + `Path=/`、`Domain` なし、`Max-Age=28800`）です。許可する例外はループバック HTTP 開発時のみで、その場合はリクエスト URL が `http` かつホストが `127.0.0.1`/`localhost`/`::1` のときだけ接頭辞なし・非 `Secure` の `allshare-session` を使います。ただし公開用構成として `ALLOWED_ORIGINS` が設定されている場合は、プロキシ下で内部リクエスト URL が HTTP ループバックでも常に `__Host-`/`Secure` を使います（判定は運用者設定とリクエスト URL のみで、`X-Forwarded-Host` 等の信頼できないヘッダーは使いません）。Web は T07 で同一オリジンの `/api` リバースプロキシを前提とし、T04 では Web を変更しません。
 - サンプル API の撤去: 未認証の `GET /api/users`、`/api/shares`、`/api/files` と配下は削除し `404` を返します。`GET /` は維持し、R2 バインディングは T25 が隔離ローカルで検証できるよう設定だけ残します（公開経路は設けません）。既存 `users`・`shares`・R2 データは削除しません。サンプルユーザーは `password_hash` が NULL のまま維持され、そのメールは再登録できません。
-- ログイン: `POST auth/login`、認証不要です。要求は `email` と `password`、応答は `user` 内の `id`、`name`、`icon` で、IDは `number` です。T05 で実装します。`password_hash` が NULL の既存サンプルユーザーは資格情報がないためログインできません。
-- 現在ユーザー: `GET auth/me/`、認証必須です。応答は `user` 内の `id`、`iconUrl`、`userName`、`userProfile` です。未認証と期限切れは `401` です。
-- 登録・ログイン応答の `name`、`icon` と現在ユーザー応答の `userName`、`iconUrl`、`userProfile` は表記が異なり、統一方法は未確定です。ログアウトのパスは草案になく未確定です。
+- ログイン（T05 実装済み）: `POST /api/auth/login`、認証不要です。要求は `email` と `password`（文字列型でない場合は `400 INVALID_INPUT`）、成功は `200` で応答は `user` 内の `id`（`number`）、`name`、`icon` です。`Origin` 必須・許可一覧のみ・`Content-Type: application/json` 必須・本文 8192 バイト以下の制限は登録と同一とし、成功応答には `Cache-Control: no-store` を付けます。メールはトリム後に小文字正規化し、`lower(email)` で照合しますが、対象は `password_hash` のある行のみです（旧 DB で併存できる大小違いの資格情報なし行はログインできません）。資格情報エラーは未知メール・パスワード誤り・資格情報なし（サンプルアカウント含む）を区別せず、すべて同一の `401 INVALID_CREDENTIALS` に統一します（メール形式やパスワード長のような構文上の不一致もこの資格情報エラー経路に含めます）。未知メール・資格情報なしの場合もダミーハッシュで Argon2id 検証と同等のコストを負担します。既存のセッション Cookie を持ってログインした場合は、新しいトークンを発行し前のセッションを同一の D1 バッチ（トランザクション）で失効します。資格情報や Cookie 値をログ・応答に出力しません。
+- ログイン試行制限（T05 実装済み）: 同一 D1 の `login_attempts` テーブルに、失敗を主体の SHA-256 ハッシュ（正規化メール / `CF-Connecting-IP`）で数えます（平文のメール・IP は保存しません）。固定 15 分ウィンドウで、メール主体 5 回失敗 / IP 主体 10 回失敗でロックし、ロック中は正しい資格情報でも `429 TOO_MANY_ATTEMPTS` を返します。未知メールも失敗として数えるため、ロックの有無からメールの存在は分かりません。IP 主体の上限により、多数アカウントへのパスワードスプレー（総当たり）も抑えます。成功時はメール主体のカウンタのみリセットし、期限切れの主体行は失敗記録時に掃除します。失敗の記録は D1 の単一 UPSERT 文で現在行に対してウィンドウ判定とインクリメントを原子的に計算するため、同時失敗が互いに上書きしてカウントが失われることはありません（ロックの事前チェックはスナップショットであり、重いパスワード検証の前に全通過した同時バーストは上限をその同時数分だけ超過しえますが、記録されたロックは次の試行から適用されます）。トレードオフとして、攻撃者が対象メールを意図的にロックアウトして最大約 15 分利用を妨げることは可能です。
+- ログアウト（T05 実装済み）: `POST /api/auth/logout` です。`Origin` 必須・許可一覧のみ、`Content-Type: application/json` 必須、本文 8192 バイト以下（本文内容は不問）という、Cookie を変更する要求共通の制限を適用します（CSRF 対策）。認証の有無にかかわらず、Cookie のセッションを DB で失効し、ログイン時と同一属性の Cookie を破棄して `204` を返します。同一要求の再実行（失効済み・Cookie なし・不正な Cookie）も `204` です（冪等）。応答には `Cache-Control: no-store` を付けます。
+- 現在ユーザー: `GET auth/me/`、認証必須です。応答は `user` 内の `id`、`iconUrl`、`userName`、`userProfile` です。未認証と期限切れは `401` です。T05 では追加しません（T06）。
+- 登録・ログイン応答の `name`、`icon` と現在ユーザー応答の `userName`、`iconUrl`、`userProfile` は表記が異なり、統一方法は未確定です。
 
 ## 不足している機能とタスク対応
 
@@ -67,14 +69,14 @@ API 草案に反映したパスと型の修正です。
 ## 未確定事項
 
 - T04 で決定済み: サーバー管理セッション（DB のダイジェスト管理）+ Cookie 方式の準備、Argon2id 保存、登録の実装パス・検証・エラー、Web と API は T07 で同一オリジン `/api` リバースプロキシ接続。フォルダ優先とページ上限は T13 で決定します。
-- 公開配信・本番運用条件は未確定です: 本番の実 Web Origin と `ALLOWED_ORIGINS` の値、Cloudflare のプランと CPU 予算（Argon2id 19MiB が収まるか未検証）、Cookie の開発用 HTTP 例外の分離方法（T05）、登録 `Idempotency-Key` の保持期間と掃除、ログイン試行の制限（T05 以降）を含みます。
+- 公開配信・本番運用条件は未確定です: 本番の実 Web Origin と `ALLOWED_ORIGINS` の値、Cloudflare のプランと CPU 予算（Argon2id 19MiB が収まるか未検証）、登録 `Idempotency-Key` の保持期間と掃除を含みます。Cookie の開発用 HTTP 例外の分離方法とログイン試行の制限は T05 で決定しました（上記）。
 - 保存先と環境変数の既定値、分割転送の初期採用は T25 で、引用の権限と引用元削除時の扱いは T29 で決定します。
 - GUESTリンクの対象範囲、ログインと受諾の要否、期限の既定値は T32 で、元の親がない場合の復元は T34 で、一括操作の部分成功と最大件数は T38 で決定します。
-- その他の作成 API の再送キー形式と保持期間、共有リンクの入力形式、ディレクトリ作成の親指定、ログイン・現在ユーザーの表記統一とエラー応答、ログアウトは未確定です。
+- その他の作成 API の再送キー形式と保持期間、共有リンクの入力形式、ディレクトリ作成の親指定、ログイン・現在ユーザーの表記統一は未確定です。ログイン・ログアウトのパスとエラー応答は T05 で決定しました（上記）。
 
 ## 根拠
 
 - [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)（Argon2id 19MiB/2回/並列1、ソルト）
 - [OWASP Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)（サーバー管理セッション、トークンのハッシュ保存、Cookie 属性）
-- [OWASP CSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)（`Origin` 検証。T04 では登録に適用し、認証後の状態変更要求への CSRF トークン要否は T05 以降で検討します）
+- [OWASP CSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)（`Origin` 検証。T04 では登録、T05 では Cookie を変更するログイン・ログアウトにも適用し、個別の CSRF トークンは追加しません）
 - [Cloudflare Workers limits](https://developers.cloudflare.com/workers/platform/limits/)（CPU 時間・メモリ 128MB。公開環境での Argon2id の予算適合は未検証）
