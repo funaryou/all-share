@@ -78,6 +78,12 @@ API 草案に反映したパスと型の修正です。
 - 成功時は `200` で `{ "repositories": [] }` の配列に `id`、`name`、`description`（未設定は空文字列）、`updatedAt`（UTC）を含む項目を更新日時の降順、同時刻ではIDの降順で返します。0件なら空配列です。
 - 未認証時は `401 UNAUTHORIZED` です。成功時も認証失敗時も `Cache-Control: no-store` を付けます。
 
+## リポジトリ詳細（T11b 実装済み）
+
+- `GET /api/repositories/{repositoryId}` は認証任意です。所有者、メンバーロール、default の順に閲覧権限を評価します。ID不正、対象なし、閲覧不可は同じ `404 NOT_FOUND` を返します。応答には `Cache-Control: no-store` を付けます。
+- 成功時は `200` で `repository` に `id`、`rootDirectoryId`、`name`、`description`（未設定は空文字列）、`createdAt`、`updatedAt`、`isAllowed` を返します。`isAllowed` は default の view が許可なら true（公開）です。非公開でも所有者や許可されたメンバーは取得できます。
+- メンバーとロールの一覧は詳細応答に含めず、T21に分離します。
+
 ## 不足している機能とタスク対応
 
 | 不足している機能 | 対応タスク |

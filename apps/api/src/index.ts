@@ -3,6 +3,7 @@ import type { Context } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import { hashPassword, verifyPassword } from './password'
+import { resolveRepositoryAccess } from './authz'
 
 type Bindings = {
   DB: D1Database
@@ -635,6 +636,57 @@ app.get('/api/repositories', async (c) => {
     'FROM repositories WHERE owner_id = ? ORDER BY updated_at DESC, id DESC',
   ).bind(actorId).all()
   return c.json({ repositories: results })
+})
+
+type RepositoryViewRow = {
+  id: number
+  ownerId: number
+  rootDirectoryId: number
+  name: string
+  description: string
+  createdAt: string
+  updatedAt: string
+  roleId: number
+  roleName: string
+  priority: number
+  view: number | null
+}
+
+app.get('/api/repositories/:repositoryId', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const notFound = () => error(c, 404, 'NOT_FOUND', 'Repository not found')
+  const raw = c.req.param('repositoryId')
+  const id = Number(raw)
+  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(id)) return notFound()
+
+  const actorId = await authenticatedUserId(c)
+  // Read the default and assigned roles with the data they protect in one snapshot.
+  const { results } = await c.env.DB.prepare(`
+    SELECT r.id, r.owner_id AS ownerId, d.id AS rootDirectoryId, r.name,
+           COALESCE(r.description, '') AS description, r.created_at AS createdAt,
+           r.updated_at AS updatedAt, role.id AS roleId, role.name AS roleName,
+           role.priority, rp.is_allowed AS view
+    FROM repositories r
+    JOIN directories d ON d.repository_id = r.id AND d.parent_id IS NULL
+    JOIN roles role ON role.repository_id = r.id
+    LEFT JOIN role_permissions rp ON rp.role_id = role.id
+      AND rp.permission_id = (SELECT id FROM permissions WHERE key = 'view')
+    WHERE r.id = ? AND (role.name = 'default' OR role.id IN (
+      SELECT mr.role_id FROM members m JOIN member_roles mr ON mr.member_id = m.id
+      WHERE m.repository_id = r.id AND m.user_id = ?
+    ))
+  `).bind(id, actorId).all<RepositoryViewRow>()
+  const base = results.find(row => row.roleName === 'default')
+  if (!base) return notFound()
+  const allowed = resolveRepositoryAccess(actorId, base.ownerId, {
+    defaultRoleId: base.roleId,
+    memberRoles: results.filter(row => row !== base).map(row => ({ id: row.roleId, priority: row.priority })),
+    locations: [results.filter(row => row.view !== null).map(row => ({ roleId: row.roleId, isAllowed: row.view === 1 }))],
+  })
+  if (!allowed) return notFound()
+
+  const { rootDirectoryId, name, description, createdAt, updatedAt } = base
+  return c.json({ repository: { id, rootDirectoryId, name, description, createdAt, updatedAt, isAllowed: base.view === 1 } })
 })
 
 // --- Repository creation (T09) ----------------------------------------------
