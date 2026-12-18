@@ -12,7 +12,54 @@ function isRepository(value: unknown): value is Repository {
     "name" in value && typeof value.name === "string" && value.name !== "";
 }
 
+type Detail = { description: string; isAllowed: boolean; updatedAt: string };
+
+function RepositoryDetail({ id }: { id: number }) {
+  const [detail, setDetail] = useState<Detail | string>();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      try {
+        const response = await fetch(`/api/repositories/${id}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (response.status === 404) {
+          setDetail("このリポジトリは見つからないか、閲覧できません。");
+          return;
+        }
+        if (!response.ok) throw new Error();
+        const { repository } = await response.json();
+        if (repository?.id !== id ||
+            typeof repository.description !== "string" ||
+            typeof repository.isAllowed !== "boolean" ||
+            typeof repository.updatedAt !== "string" ||
+            Number.isNaN(Date.parse(repository.updatedAt))) throw new Error();
+        setDetail(repository);
+      } catch {
+        if (!controller.signal.aborted) setDetail("詳細を取得できませんでした。");
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [id]);
+
+  if (detail === undefined) return <p role="status">詳細を読み込み中…</p>;
+  if (typeof detail === "string") return <p role="alert" className="field-error">{detail}</p>;
+  return (
+    <div className="mt-2 rounded-xl bg-[var(--mint-tint)] p-4">
+      <p className="whitespace-pre-wrap">{detail.description || "説明はありません。"}</p>
+      <p className="mt-2 text-sm">
+        {detail.isAllowed ? "公開" : "非公開"} · 更新日{" "}
+        <time dateTime={detail.updatedAt}>{new Date(detail.updatedAt).toLocaleDateString("ja-JP")}</time>
+      </p>
+    </div>
+  );
+}
+
 export default function OwnedRepositories() {
+  const [selectedId, setSelectedId] = useState<number | null>(null);
   const [items, setItems] = useState<Repository[] | null>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -94,7 +141,19 @@ export default function OwnedRepositories() {
           <div aria-live="polite" className="mt-4">
             {items.length ? (
               <ul className="divide-y divide-[var(--line)]">
-                {items.map(item => <li key={item.id} className="py-2 wrap-anywhere">{item.name}</li>)}
+                {items.map(item => (
+                  <li key={item.id} className="py-2 wrap-anywhere">
+                    <button
+                      type="button"
+                      className="text-link text-left"
+                      aria-expanded={selectedId === item.id}
+                      onClick={() => setSelectedId(selectedId === item.id ? null : item.id)}
+                    >
+                      {item.name}
+                    </button>
+                    {selectedId === item.id && <RepositoryDetail id={item.id} />}
+                  </li>
+                ))}
               </ul>
             ) : (
               <p>まだリポジトリがありません。</p>
