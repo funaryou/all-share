@@ -12,9 +12,82 @@ function isRepository(value: unknown): value is Repository {
     "name" in value && typeof value.name === "string" && value.name !== "";
 }
 
-type Detail = { description: string; isAllowed: boolean; updatedAt: string };
+type Detail = Repository & { description: string; isAllowed: boolean; updatedAt: string };
 
-function RepositoryDetail({ id }: { id: number }) {
+type EditProps = {
+  saving: boolean;
+  setSaving: (saving: boolean) => void;
+  onSaved: () => void;
+};
+
+function RepositorySettings({ detail, saving, setSaving, onSaved }: EditProps & { detail: Detail }) {
+  const [editing, setEditing] = useState(false);
+  const [error, setError] = useState("");
+
+  async function save(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving) return;
+    const fields = new FormData(event.currentTarget);
+    const name = String(fields.get("name") ?? "").trim();
+    const description = String(fields.get("description") ?? "").trim();
+    const isAllowed = fields.has("isAllowed");
+    if (!name || [...name].length > 100 || [...description].length > 500) {
+      setError("名前は1〜100文字、説明は500文字以内で入力してください。");
+      return;
+    }
+    const changes: Partial<Pick<Detail, "name" | "description" | "isAllowed">> = {};
+    if (name !== detail.name) changes.name = name;
+    if (description !== detail.description) changes.description = description;
+    if (isAllowed !== detail.isAllowed) changes.isAllowed = isAllowed;
+    if (!Object.keys(changes).length) {
+      setEditing(false);
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      const response = await fetch(`/api/repositories/${detail.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(changes),
+      });
+      if (response.status !== 204) throw new Error();
+      onSaved();
+    } catch {
+      setError("設定を保存できませんでした。入力内容を確認してもう一度お試しください。");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (!editing) {
+    return (
+      <button type="button" className="btn-secondary mt-4" disabled={saving}
+        onClick={() => { setError(""); setEditing(true); }}>
+        設定を編集
+      </button>
+    );
+  }
+  return (
+    <form method="post" onSubmit={save} className="mt-4">
+      <fieldset disabled={saving}>
+        <label className="field-label" htmlFor="edit-name">リポジトリ名</label>
+        <input className="field-input" id="edit-name" name="name" defaultValue={detail.name} required />
+        <label className="field-label mt-4" htmlFor="edit-description">説明</label>
+        <textarea className="field-input" id="edit-description" name="description" defaultValue={detail.description} />
+        <label className="mt-4 flex items-center gap-2">
+          <input type="checkbox" name="isAllowed" defaultChecked={detail.isAllowed} />
+          このリポジトリを公開する
+        </label>
+        {error && <p role="alert" className="field-error">{error}</p>}
+        <button type="submit" className="btn-primary mt-4">{saving ? "保存中…" : "設定を保存"}</button>
+        <button type="button" className="btn-secondary mt-2" onClick={() => setEditing(false)}>キャンセル</button>
+      </fieldset>
+    </form>
+  );
+}
+
+function RepositoryDetail({ id, ...editProps }: EditProps & { id: number }) {
   const [detail, setDetail] = useState<Detail | string>();
 
   useEffect(() => {
@@ -31,7 +104,7 @@ function RepositoryDetail({ id }: { id: number }) {
         }
         if (!response.ok) throw new Error();
         const { repository } = await response.json();
-        if (repository?.id !== id ||
+        if (repository?.id !== id || typeof repository.name !== "string" || !repository.name ||
             typeof repository.description !== "string" ||
             typeof repository.isAllowed !== "boolean" ||
             typeof repository.updatedAt !== "string" ||
@@ -54,12 +127,15 @@ function RepositoryDetail({ id }: { id: number }) {
         {detail.isAllowed ? "公開" : "非公開"} · 更新日{" "}
         <time dateTime={detail.updatedAt}>{new Date(detail.updatedAt).toLocaleDateString("ja-JP")}</time>
       </p>
+      <RepositorySettings detail={detail} {...editProps} />
     </div>
   );
 }
 
 export default function OwnedRepositories() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [revision, setRevision] = useState(0);
   const [items, setItems] = useState<Repository[] | null>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -85,11 +161,11 @@ export default function OwnedRepositories() {
     }
     void load();
     return () => controller.abort();
-  }, []);
+  }, [revision]);
 
   async function create(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving || !items) return;
+    if (saving || savingSettings || !items) return;
     const form = event.currentTarget;
     const name = String(new FormData(form).get("name") ?? "").trim();
     if (!name || [...name].length > 100) {
@@ -146,12 +222,21 @@ export default function OwnedRepositories() {
                     <button
                       type="button"
                       className="text-link text-left"
+                      disabled={saving || savingSettings}
                       aria-expanded={selectedId === item.id}
                       onClick={() => setSelectedId(selectedId === item.id ? null : item.id)}
                     >
                       {item.name}
                     </button>
-                    {selectedId === item.id && <RepositoryDetail id={item.id} />}
+                    {selectedId === item.id && (
+                      <RepositoryDetail
+                        key={revision}
+                        id={item.id}
+                        saving={savingSettings || saving}
+                        setSaving={setSavingSettings}
+                        onSaved={() => setRevision(value => value + 1)}
+                      />
+                    )}
                   </li>
                 ))}
               </ul>
@@ -161,9 +246,9 @@ export default function OwnedRepositories() {
           </div>
           <form method="post" onSubmit={create} className="mt-6">
             <label className="field-label" htmlFor="repository-name">新しいリポジトリ名</label>
-            <input id="repository-name" className="field-input" name="name" required disabled={saving} />
+            <input id="repository-name" className="field-input" name="name" required disabled={saving || savingSettings} />
             {error && <p className="field-error" role="alert">{error}</p>}
-            <button className="btn-primary mt-4" type="submit" disabled={saving}>
+            <button className="btn-primary mt-4" type="submit" disabled={saving || savingSettings}>
               {saving ? "作成中…" : "非公開で作成"}
             </button>
           </form>
