@@ -118,4 +118,5 @@ if (failures > 0) {
   console.error(`FAILURES: ${failures}`)
   process.exit(1)
 }
+await import('./test-directory-children')
 console.log('all authz checks passed')
