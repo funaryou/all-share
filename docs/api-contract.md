@@ -69,6 +69,14 @@ API 草案に反映したパスと型の修正です。
 - `name`、`description`、`isAllowed` のうち1項目以上を指定します。検証・トリムは作成と同じで、入力不正は `400` です。省略した項目を維持し、空文字列で説明を消去できます。
 - `isAllowed` は true で公開、false または null で非公開です。default の view と本体の更新をまとめて確定します。成功時は本文なしの `204` です。
 
+## ロール（T18b 実装済み）
+
+- `GET /api/repositories/{repositoryId}/roles` は認証必須です。閲覧権限はリポジトリ詳細と同じ判定（T10/T11b）を使い、ID不正・対象なし・閲覧不可は同じ `404 NOT_FOUND` です。成功時は `200` で `{ "roles": [{ "id", "name", "priority" }] }` を priority 昇順（同じならID昇順）で返します。
+- `POST /api/repositories/{repositoryId}/roles` と `PATCH /api/repositories/{repositoryId}/roles/{roleId}` は所有者のみ利用できます（初期の管理操作は owner のみ）。未認証は `401`、所有者以外・対象なし・別リポジトリのロールは `404` です。
+- 作成は `name`（トリム後 1〜64 文字）と `priority`（0 以上の整数）が必須です。更新はどちらか一方以上を指定し、省略した項目は維持します。
+- 同一リポジトリ内の名前・順位の重複は `409 ROLE_NAME_TAKEN` / `409 ROLE_PRIORITY_TAKEN` で拒否します。別リポジトリでは同じ値を使えます。`owner` と `default` は変更できず `409 PROTECTED_ROLE` です（削除と保護の詳細は T19）。
+- 作成成功は `201` で `{ "role": { "id", "name", "priority" } }`、更新成功は本文なしの `204` です。`Origin`・`Content-Type`・本文サイズの制限はリポジトリ作成と同じで、入力不正は `400 INVALID_INPUT` です。権限の配列は T20 で追加します。
+
 ## 権限判定（T10 実装済み）
 
 - 中核は `apps/api/src/authz.ts` の純粋関数です。DB からの行取得は呼び出し側が行い、T11 以降の取得・設定 API が利用します。
