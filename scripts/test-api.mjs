@@ -792,6 +792,103 @@ async function phaseCurrentUser() {
   await stopWorker();
 }
 
+async function phaseProfile() {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-profile-'));
+  tmps.add(tmp);
+  runWrangler(['d1', 'migrations', 'apply', 'allshare-db', '--local', '--persist-to', tmp]);
+  const base = await startWorker(tmp);
+  console.log('ok worker ready (profile)');
+
+  const profile = (id) => request(base, { path: `/api/users/${id}` });
+  const patch = (body, opts = {}) => request(base, {
+    method: 'PATCH',
+    path: '/api/users/me',
+    headers: {
+      ...(opts.origin === null ? {} : { Origin: opts.origin ?? ORIGIN_LOCAL }),
+      'Content-Type': opts.contentType ?? 'application/json',
+      ...(opts.cookie ? { Cookie: opts.cookie } : {}),
+    },
+    body: opts.rawBody ?? JSON.stringify(body),
+  });
+  const noStore = (res) => (res.headers['cache-control'] ?? '').includes('no-store');
+
+  const a = await register(base, { user: 'Profile A', email: 'profile-a@example.com', password: PW.me, checkPassword: PW.me });
+  const b = await register(base, { user: 'Profile B', email: 'profile-b@example.com', password: PW.other, checkPassword: PW.other });
+  const aId = a.json?.user?.id;
+  const bId = b.json?.user?.id;
+  const aPair = cookiePairOf(await login(base, { email: 'profile-a@example.com', password: PW.me }));
+  const bPair = cookiePairOf(await login(base, { email: 'profile-b@example.com', password: PW.other }));
+
+  let res = await profile(aId);
+  record('profile get: public draft shape, empty description, no-store, no email',
+    res.status === 200 && noStore(res) &&
+    res.json?.user?.id === aId && res.json?.user?.userName === 'Profile A' &&
+    res.json?.user?.iconUrl === '' && res.json?.user?.userProfile === '' &&
+    Object.keys(res.json?.user ?? {}).sort().join(',') === 'iconUrl,id,userName,userProfile' &&
+    !res.text.includes('profile-a@example.com'),
+    `got ${res.status}`);
+  for (const raw of ['abc', '0', '-1', '1.5']) {
+    res = await profile(raw);
+    record(`profile get: invalid id ${raw} -> 404 NOT_FOUND`,
+      res.status === 404 && res.json?.error?.code === 'NOT_FOUND', `got ${res.status}`);
+  }
+  res = await profile(999999);
+  record('profile get: unknown id -> 404 NOT_FOUND',
+    res.status === 404 && res.json?.error?.code === 'NOT_FOUND', `got ${res.status}`);
+
+  res = await patch({ userName: 'No Auth' });
+  record('profile update: unauthenticated -> 401', res.status === 401 && res.json?.error?.code === 'UNAUTHORIZED', `got ${res.status}`);
+  res = await patch({ userName: 'No Origin' }, { origin: null, cookie: aPair });
+  record('profile update: missing Origin -> 403', res.status === 403 && res.json?.error?.code === 'ORIGIN_NOT_ALLOWED', `got ${res.status}`);
+  res = await patch({ userName: 'Bad Type' }, { contentType: 'text/plain', cookie: aPair });
+  record('profile update: non-JSON content type -> 415', res.status === 415, `got ${res.status}`);
+
+  const invalid = [
+    [{}, 'no fields'],
+    [{ userName: '' }, 'empty name'],
+    [{ userName: '   ' }, 'blank name'],
+    [{ userName: 'x'.repeat(65) }, '65-char name'],
+    [{ userName: 'bad\u0000name' }, 'control char in name'],
+    [{ userName: 5 }, 'non-string name'],
+    [{ userProfile: 'x'.repeat(501) }, '501-char description'],
+    [{ userProfile: 5 }, 'non-string description'],
+    [{ iconFileId: 1 }, 'unsupported icon'],
+    [{ iconFileId: 1, userName: 'With Icon' }, 'unsupported icon with name'],
+  ];
+  for (const [body, label] of invalid) {
+    res = await patch(body, { cookie: aPair });
+    record(`profile update: ${label} -> 400 INVALID_INPUT`,
+      res.status === 400 && res.json?.error?.code === 'INVALID_INPUT', `got ${res.status}`);
+  }
+
+  res = await patch({ userName: '  Renamed A  ', userProfile: '  Hello profile  ' }, { cookie: aPair });
+  record('profile update: valid fields -> 204', res.status === 204, `got ${res.status}`);
+  res = await profile(aId);
+  record('profile get: trimmed update is reflected',
+    res.status === 200 && res.json?.user?.userName === 'Renamed A' && res.json?.user?.userProfile === 'Hello profile');
+  res = await request(base, { path: '/api/auth/me', headers: { Cookie: aPair } });
+  record('auth/me: description is reflected as userProfile',
+    res.status === 200 && res.json?.user?.userProfile === 'Hello profile');
+
+  // The body cannot choose another user: ids are ignored, only the session user changes.
+  res = await patch({ id: bId, userId: bId, userName: 'Hacked B', userProfile: 'Hacked B profile' }, { cookie: aPair });
+  record('profile update: body user id is ignored -> 204', res.status === 204, `got ${res.status}`);
+  const bAfter = await profile(bId);
+  const aAfter = await profile(aId);
+  record('profile update: other user is unchanged, session user updated',
+    bAfter.json?.user?.userName === 'Profile B' && bAfter.json?.user?.userProfile === '' &&
+    aAfter.json?.user?.userName === 'Hacked B' && aAfter.json?.user?.userProfile === 'Hacked B profile');
+
+  res = await patch({ userProfile: '' }, { cookie: bPair });
+  record('profile update: empty description clears it -> 204', res.status === 204, `got ${res.status}`);
+  res = await profile(bId);
+  record('profile get: cleared description is empty', res.json?.user?.userProfile === '');
+  res = await patch({ userName: 'Profile B' }, { cookie: bPair });
+  record('profile update: same name again -> 204', res.status === 204, `got ${res.status}`);
+
+  await stopWorker();
+}
+
 async function phaseOldSchema() {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-old-'));
   tmps.add(tmp);
@@ -1296,6 +1393,7 @@ try {
   await phaseFresh();
   await phaseLoginLogout();
   await phaseCurrentUser();
+  await phaseProfile();
   await phaseRepositoryCreate();
   await phaseAccessControlDb();
   await phaseOldSchema();

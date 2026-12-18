@@ -571,7 +571,7 @@ app.post('/api/auth/logout', async (c) => {
 // the same 401 body (missing, malformed, unknown, revoked and both expiries are
 // indistinguishable) and no-store, on success and failure alike.
 type SessionUserRow = { user_id: number }
-type MeUserRow = { id: number; name: string }
+type MeUserRow = { id: number; name: string; description: string | null }
 
 // Validates the session cookie and refreshes last_used_at in one statement.
 // Shared by GET /api/auth/me and authenticated write routes (T09).
@@ -608,14 +608,13 @@ async function currentUser(c: Ctx): Promise<Response> {
   const id = await authenticatedUserId(c)
   if (id === null) return unauthorized()
 
-  const user = await c.env.DB.prepare('SELECT id, name FROM users WHERE id = ?')
+  const user = await c.env.DB.prepare('SELECT id, name, description FROM users WHERE id = ?')
     .bind(id).first<MeUserRow>()
   if (!user) return unauthorized()
 
-  // The users table has no icon/profile columns yet; the existing empty-string
-  // convention from register/login responses applies until those columns exist.
+  // Icons stay empty until T26 stores an upload reference.
   return c.json({
-    user: { id, userName: user.name, iconUrl: '', userProfile: '' },
+    user: { id, userName: user.name, iconUrl: '', userProfile: user.description ?? '' },
   }, 200)
 }
 
@@ -625,6 +624,71 @@ async function currentUser(c: Ctx): Promise<Response> {
 // strict routing for the rest of the API.
 app.get('/api/auth/me', currentUser)
 app.get('/api/auth/me/', currentUser)
+
+// --- Profiles (T41a) ---------------------------------------------------------
+// Read by id (others and self alike), update only through /me: the actor is
+// always the session user, so a request can never name someone else to edit.
+
+const PROFILE_DESCRIPTION_MAX_CHARS = 500
+
+type ProfileRow = { id: number; name: string; description: string | null }
+
+app.get('/api/users/:userId', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const raw = c.req.param('userId')
+  const id = Number(raw)
+  const notFound = () => error(c, 404, 'NOT_FOUND', 'User not found')
+  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(id)) return notFound()
+
+  // Public profile fields only: email and any credential data never leave.
+  const user = await c.env.DB.prepare('SELECT id, name, description FROM users WHERE id = ?')
+    .bind(id).first<ProfileRow>()
+  if (!user) return notFound()
+
+  return c.json({
+    user: { id: user.id, userName: user.name, iconUrl: '', userProfile: user.description ?? '' },
+  }, 200)
+})
+
+app.patch('/api/users/me', async (c) => {
+  if (!isAllowedOrigin(c)) return error(c, 403, 'ORIGIN_NOT_ALLOWED', 'Origin is not allowed')
+  if (c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    return error(c, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json')
+  }
+  const actorId = await authenticatedUserId(c)
+  if (actorId === null) return error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+
+  const parsed = await readJsonObject(c)
+  if ('error' in parsed) return parsed.error
+  const { userName, userProfile, iconFileId } = parsed.body
+  // Icons are not stored yet (T26); reject instead of reporting a false success.
+  if (iconFileId !== undefined) {
+    return error(c, 400, 'INVALID_INPUT', 'icon changes are not supported yet')
+  }
+  if (userName !== undefined && (typeof userName !== 'string' || !userName.trim() ||
+      charLength(userName.trim()) > NAME_MAX_CHARS || CONTROL_CHARS_RE.test(userName.trim()))) {
+    return error(c, 400, 'INVALID_INPUT', `userName must be 1-${NAME_MAX_CHARS} characters`)
+  }
+  if (userProfile !== undefined && (typeof userProfile !== 'string' ||
+      charLength(userProfile.trim()) > PROFILE_DESCRIPTION_MAX_CHARS)) {
+    return error(c, 400, 'INVALID_INPUT', `userProfile must be ${PROFILE_DESCRIPTION_MAX_CHARS} characters or fewer`)
+  }
+  if (userName === undefined && userProfile === undefined) {
+    return error(c, 400, 'INVALID_INPUT', 'At least one field is required')
+  }
+
+  const name = userName === undefined ? undefined : userName.trim()
+  const profile = userProfile === undefined ? undefined : userProfile.trim()
+  try {
+    const result = await c.env.DB.prepare(
+      'UPDATE users SET name = COALESCE(?, name), description = COALESCE(?, description), updated_at = ? WHERE id = ?',
+    ).bind(name ?? null, profile ?? null, new Date().toISOString(), actorId).run()
+    if (!result.meta.changes) return error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+    return c.body(null, 204)
+  } catch {
+    return error(c, 500, 'INTERNAL_ERROR', 'Profile update failed')
+  }
+})
 
 app.get('/api/repositories', async (c) => {
   c.header('Cache-Control', 'no-store')

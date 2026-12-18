@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { SiteHeader } from "./_components/AuthShell";
@@ -24,7 +25,7 @@ const apiOrigin = (process.env.API_ORIGIN ?? "http://127.0.0.1:8787").replace(
   "",
 );
 
-function currentUserName(data: unknown): string | null {
+function currentUser(data: unknown): { id: number; userName: string } | null {
   if (data === null || typeof data !== "object" || !("user" in data)) {
     return null;
   }
@@ -48,7 +49,7 @@ function currentUserName(data: unknown): string | null {
   if (typeof iconUrl !== "string" || typeof userProfile !== "string") {
     return null;
   }
-  return userName;
+  return { id, userName };
 }
 
 export default async function Home() {
@@ -84,10 +85,10 @@ export default async function Home() {
     redirect("/login");
   }
 
-  let userName: string | null = null;
+  let current: { id: number; userName: string } | null = null;
   if (response?.ok) {
     const data: unknown = await response.json().catch(() => null);
-    userName = currentUserName(data);
+    current = currentUser(data);
   }
 
   return (
@@ -96,12 +97,15 @@ export default async function Home() {
       <main className="home-main">
         <h1 className="auth-title">ホーム</h1>
 
-        {userName !== null ? (
+        {current !== null ? (
           <section className="home-card" aria-labelledby="current-user">
             <p className="text-sm text-[var(--muted)]">ログイン中のユーザー</p>
             <p id="current-user" className="mt-2 text-2xl font-bold text-[var(--navy)]">
-              {userName}
+              {current.userName}
             </p>
+            <Link href={`/users/${current.id}`} className="text-link mt-4 inline-block">
+              プロフィールを見る
+            </Link>
             <LogoutButton />
           </section>
         ) : (
@@ -115,7 +119,7 @@ export default async function Home() {
             <RetryButton />
           </section>
         )}
-        {userName !== null && <OwnedRepositories />}
+        {current !== null && <OwnedRepositories />}
       </main>
     </div>
   );
