@@ -941,6 +941,16 @@ async function phaseRepositoryCreate() {
   record('repo phase: other login -> 200', res.status === 200, `got ${res.status}`);
   const otherPair = cookiePairOf(res);
 
+  const list = (cookie) => request(base, {
+    path: '/api/repositories',
+    headers: cookie ? { Cookie: cookie } : {},
+  });
+  res = expectRepo('list unauthenticated -> 401', await list(), 401, 'UNAUTHORIZED');
+  record('list unauthorized is not cached', res.headers['cache-control'] === 'no-store');
+  res = await list(ownerPair);
+  record('list empty -> 200 with empty array', res.status === 200 &&
+    Array.isArray(res.json?.repositories) && res.json.repositories.length === 0);
+
   // Auth / CSRF / body guards (same rules as the existing cookie routes).
   const minimal = { name: 'Guard Repo', description: 'guard' };
   expectRepo('create unauthenticated -> 401 UNAUTHORIZED',
@@ -1002,6 +1012,13 @@ async function phaseRepositoryCreate() {
   res = await repo({ name: 'Other Actor Repo', description: 'other' }, { cookie: otherPair, key: keyA });
   expectRepo('same key from another actor -> 201', res, 201);
   const repoOther = res.json;
+  res = await list(otherPair);
+  const owned = res.json?.repositories;
+  record('list returns only owned repositories, excluding public and private ones owned by others',
+    res.status === 200 && res.headers['cache-control'] === 'no-store' &&
+    owned?.length === 1 && owned[0].id === repoOther.id &&
+    owned[0].name === repoOther.name && owned[0].description === repoOther.description &&
+    Number.isFinite(Date.parse(owned[0].updatedAt)));
   record('same key from another actor creates a different repository',
     repoOther?.id !== repoA?.id && repoOther?.rootDirectoryId !== repoA?.rootDirectoryId);
 
