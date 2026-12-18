@@ -12,7 +12,8 @@
     "db:migrate": "bun run --cwd apps/api db:migrate",
     "db:seed": "bun run --cwd apps/api db:seed",
     "test:api": "bun scripts/test-api.mjs",
-    "test:authz": "bun scripts/test-authz.ts"
+    "test:authz": "bun scripts/test-authz.ts",
+    "test:files": "bun scripts/test-file-storage.ts"
   },
   "devDependencies": {
     "concurrently": "^9.2.1",
