@@ -652,16 +652,10 @@ type RepositoryViewRow = {
   view: number | null
 }
 
-app.get('/api/repositories/:repositoryId', async (c) => {
-  c.header('Cache-Control', 'no-store')
-  const notFound = () => error(c, 404, 'NOT_FOUND', 'Repository not found')
-  const raw = c.req.param('repositoryId')
-  const id = Number(raw)
-  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(id)) return notFound()
-
-  const actorId = await authenticatedUserId(c)
-  // Read the default and assigned roles with the data they protect in one snapshot.
-  const { results } = await c.env.DB.prepare(`
+// Read the default and assigned roles with the data they protect in one
+// snapshot, then resolve view access (T10). Shared by detail and role list.
+async function repositoryViewAccess(db: D1Database, id: number, actorId: number | null) {
+  const { results } = await db.prepare(`
     SELECT r.id, r.owner_id AS ownerId, d.id AS rootDirectoryId, r.name,
            COALESCE(r.description, '') AS description, r.created_at AS createdAt,
            r.updated_at AS updatedAt, role.id AS roleId, role.name AS roleName,
@@ -677,14 +671,27 @@ app.get('/api/repositories/:repositoryId', async (c) => {
     ))
   `).bind(id, actorId).all<RepositoryViewRow>()
   const base = results.find(row => row.roleName === 'default')
-  if (!base) return notFound()
+  if (!base) return null
   const allowed = resolveRepositoryAccess(actorId, base.ownerId, {
     defaultRoleId: base.roleId,
     memberRoles: results.filter(row => row !== base).map(row => ({ id: row.roleId, priority: row.priority })),
     locations: [results.filter(row => row.view !== null).map(row => ({ roleId: row.roleId, isAllowed: row.view === 1 }))],
   })
-  if (!allowed) return notFound()
+  return { base, allowed }
+}
 
+app.get('/api/repositories/:repositoryId', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const notFound = () => error(c, 404, 'NOT_FOUND', 'Repository not found')
+  const raw = c.req.param('repositoryId')
+  const id = Number(raw)
+  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(id)) return notFound()
+
+  const actorId = await authenticatedUserId(c)
+  const access = await repositoryViewAccess(c.env.DB, id, actorId)
+  if (!access?.allowed) return notFound()
+
+  const { base } = access
   const { rootDirectoryId, name, description, createdAt, updatedAt } = base
   return c.json({ repository: { id, rootDirectoryId, name, description, createdAt, updatedAt, isAllowed: base.view === 1 } })
 })
@@ -891,6 +898,146 @@ app.patch('/api/repositories/:repositoryId', async (c) => {
     return c.body(null, 204)
   } catch {
     return error(c, 500, 'INTERNAL_ERROR', 'Repository update failed')
+  }
+})
+
+// --- Roles (T18b) -----------------------------------------------------------
+
+const ROLE_NAME_MAX_CHARS = 64
+
+type RoleRow = { id: number; name: string; priority: number }
+
+function roleFields(c: Ctx, { name, priority }: Record<string, unknown>) {
+  if (name !== undefined && (typeof name !== 'string' || !name.trim() ||
+      charLength(name.trim()) > ROLE_NAME_MAX_CHARS || CONTROL_CHARS_RE.test(name.trim()))) {
+    return { error: error(c, 400, 'INVALID_INPUT', `name must be 1-${ROLE_NAME_MAX_CHARS} characters`) }
+  }
+  if (priority !== undefined && (typeof priority !== 'number' || !Number.isSafeInteger(priority) || priority < 0)) {
+    return { error: error(c, 400, 'INVALID_INPUT', 'priority must be a non-negative integer') }
+  }
+  return { name: name?.trim(), priority }
+}
+
+function roleConflict(c: Ctx, rows: { name: string; priority: number }[], name?: string, priority?: number) {
+  if (priority !== undefined && rows.some(row => row.priority === priority)) {
+    return error(c, 409, 'ROLE_PRIORITY_TAKEN', 'A role with this priority already exists in the repository')
+  }
+  if (name !== undefined && rows.some(row => row.name === name)) {
+    return error(c, 409, 'ROLE_NAME_TAKEN', 'A role with this name already exists in the repository')
+  }
+  return error(c, 500, 'INTERNAL_ERROR', 'Role update failed')
+}
+
+// Management is owner-only for now; later permission rows can extend it.
+async function isRepositoryOwner(db: D1Database, repositoryId: number, actorId: number): Promise<boolean> {
+  return !!(await db.prepare('SELECT 1 FROM repositories WHERE id = ? AND owner_id = ?')
+    .bind(repositoryId, actorId).first())
+}
+
+app.get('/api/repositories/:repositoryId/roles', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const notFound = () => error(c, 404, 'NOT_FOUND', 'Repository not found')
+  const raw = c.req.param('repositoryId')
+  const id = Number(raw)
+  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(id)) return notFound()
+
+  const actorId = await authenticatedUserId(c)
+  if (actorId === null) return error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+  const access = await repositoryViewAccess(c.env.DB, id, actorId)
+  if (!access?.allowed) return notFound()
+
+  const { results } = await c.env.DB.prepare(
+    'SELECT id, name, priority FROM roles WHERE repository_id = ? ORDER BY priority, id',
+  ).bind(id).all<RoleRow>()
+  return c.json({ roles: results })
+})
+
+app.post('/api/repositories/:repositoryId/roles', async (c) => {
+  if (!isAllowedOrigin(c)) return error(c, 403, 'ORIGIN_NOT_ALLOWED', 'Origin is not allowed')
+  if (c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    return error(c, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json')
+  }
+  const actorId = await authenticatedUserId(c)
+  if (actorId === null) return error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+  const raw = c.req.param('repositoryId')
+  const id = Number(raw)
+  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(id)) return c.notFound()
+
+  const parsed = await readJsonObject(c)
+  if ('error' in parsed) return parsed.error
+  const fields = roleFields(c, parsed.body)
+  if ('error' in fields) return fields.error
+  const { name, priority } = fields
+  if (name === undefined || priority === undefined) {
+    return error(c, 400, 'INVALID_INPUT', 'name and priority are required')
+  }
+
+  const db = c.env.DB
+  try {
+    // The owner check and the insert are one statement, so a transfer between
+    // them cannot let a former owner add a role.
+    const created = await db.prepare(
+      'INSERT INTO roles (repository_id, name, priority) ' +
+      'SELECT id, ?, ? FROM repositories WHERE id = ? AND owner_id = ? ' +
+      'RETURNING id, name, priority',
+    ).bind(name, priority, id, actorId).first<RoleRow>()
+    if (!created) return error(c, 404, 'NOT_FOUND', 'Repository not found')
+    return c.json({ role: created }, 201)
+  } catch {
+    const { results } = await db.prepare(
+      'SELECT name, priority FROM roles WHERE repository_id = ? AND (name = ? OR priority = ?)',
+    ).bind(id, name, priority).all<{ name: string; priority: number }>()
+    return roleConflict(c, results, name, priority)
+  }
+})
+
+app.patch('/api/repositories/:repositoryId/roles/:roleId', async (c) => {
+  if (!isAllowedOrigin(c)) return error(c, 403, 'ORIGIN_NOT_ALLOWED', 'Origin is not allowed')
+  if (c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    return error(c, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json')
+  }
+  const actorId = await authenticatedUserId(c)
+  if (actorId === null) return error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+  const notFound = () => error(c, 404, 'NOT_FOUND', 'Repository or role not found')
+  const rawRepo = c.req.param('repositoryId')
+  const id = Number(rawRepo)
+  const rawRole = c.req.param('roleId')
+  const roleId = Number(rawRole)
+  if (!/^[1-9][0-9]*$/.test(rawRepo) || !Number.isSafeInteger(id) ||
+      !/^[1-9][0-9]*$/.test(rawRole) || !Number.isSafeInteger(roleId)) return notFound()
+
+  const parsed = await readJsonObject(c)
+  if ('error' in parsed) return parsed.error
+  const fields = roleFields(c, parsed.body)
+  if ('error' in fields) return fields.error
+  const { name, priority } = fields
+  if (name === undefined && priority === undefined) {
+    return error(c, 400, 'INVALID_INPUT', 'At least one of name or priority is required')
+  }
+
+  const db = c.env.DB
+  // Check ownership before role existence so a non-owner cannot probe role IDs.
+  if (!(await isRepositoryOwner(db, id, actorId))) return notFound()
+  const target = await db.prepare('SELECT id, name FROM roles WHERE id = ? AND repository_id = ?')
+    .bind(roleId, id).first<{ id: number; name: string }>()
+  if (!target) return notFound()
+  // owner/default are system roles; protection and deletion are T19's scope.
+  if (target.name === 'owner' || target.name === 'default') {
+    return error(c, 409, 'PROTECTED_ROLE', 'System roles cannot be changed')
+  }
+
+  try {
+    const updated = await db.prepare(
+      'UPDATE roles SET name = COALESCE(?, name), priority = COALESCE(?, priority), updated_at = ? ' +
+      'WHERE id = ? AND repository_id = ?',
+    ).bind(name ?? null, priority ?? null, new Date().toISOString(), roleId, id).run()
+    if (!updated.meta.changes) return notFound()
+    return c.body(null, 204)
+  } catch {
+    const { results } = await db.prepare(
+      'SELECT name, priority FROM roles WHERE repository_id = ? AND id <> ? AND (name = ? OR priority = ?)',
+    ).bind(id, roleId, name ?? '', priority ?? -1).all<{ name: string; priority: number }>()
+    return roleConflict(c, results, name, priority)
   }
 })
 

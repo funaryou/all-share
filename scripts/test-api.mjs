@@ -948,6 +948,165 @@ async function checkRepositorySettings(tmp, id, owner, other) {
   record('settings null makes private and preserves name', hidden.visible === 0 && hidden.name === 'Renamed');
 }
 
+// --- Role list / create / update (T18b) --------------------------------------
+async function checkRepositoryRoles(tmp, repoId, otherRepoId, owner, other) {
+  const sql = (command) => runWrangler(['d1', 'execute', 'allshare-db', '--local', '--persist-to', tmp, '--command', command]);
+  let base = await startWorker(tmp);
+  const call = (method, p, body, { cookie = owner, origin = ORIGIN_LOCAL, contentType = 'application/json' } = {}) => request(base, {
+    method,
+    path: p,
+    headers: {
+      ...(origin === null ? {} : { Origin: origin }),
+      ...(contentType === null ? {} : { 'Content-Type': contentType }),
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const rolesPath = (id = repoId) => `/api/repositories/${id}/roles`;
+  const list = (cookie, id) => call('GET', rolesPath(id), undefined, { cookie });
+
+  let res = await list(null);
+  record('roles list unauthenticated -> 401', res.status === 401 && res.json?.error?.code === 'UNAUTHORIZED', `got ${res.status}`);
+  res = await list(other);
+  record('roles list hides a private repository from outsiders', res.status === 404 && res.json?.error?.code === 'NOT_FOUND', `got ${res.status}`);
+  for (const badId of ['1e0', String(Number.MAX_SAFE_INTEGER + 1), String(Number.MAX_SAFE_INTEGER)]) {
+    res = await list(owner, badId);
+    record(`roles list invalid or missing repository ${badId} -> 404`, res.status === 404 && res.json?.error?.code === 'NOT_FOUND', `got ${res.status}`);
+  }
+  res = await list(owner);
+  const initialRoles = res.json?.roles;
+  record('roles list owner -> 200 with owner/default/GUEST ordered by priority',
+    res.status === 200 && res.headers['cache-control'] === 'no-store' &&
+    Array.isArray(initialRoles) &&
+    initialRoles.map((r) => r.name).join(',') === 'default,owner,GUEST' &&
+    initialRoles.every((r) => Number.isSafeInteger(r.id) && Number.isInteger(r.priority)) &&
+    Object.keys(initialRoles[0]).sort().join(',') === 'id,name,priority',
+    `got ${res.status}`);
+  const byName = Object.fromEntries((initialRoles ?? []).map((r) => [r.name, r]));
+
+  res = await call('POST', rolesPath(), { name: 'X', priority: 10 }, { cookie: null });
+  record('role create unauthenticated -> 401', res.status === 401, `got ${res.status}`);
+  res = await call('POST', rolesPath(), { name: 'X', priority: 10 }, { origin: 'https://evil.example.com' });
+  record('role create foreign origin -> 403', res.status === 403, `got ${res.status}`);
+  res = await call('POST', rolesPath(), { name: 'X', priority: 10 }, { origin: null });
+  record('role create missing origin -> 403', res.status === 403, `got ${res.status}`);
+  res = await call('POST', rolesPath(), { name: 'X', priority: 10 }, { contentType: 'text/plain' });
+  record('role create text/plain -> 415', res.status === 415, `got ${res.status}`);
+  res = await call('POST', rolesPath(), { name: 'X', priority: 10, pad: 'x'.repeat(9000) });
+  record('role create oversized body -> 413', res.status === 413, `got ${res.status}`);
+  for (const [label, body] of [
+    ['missing fields', {}],
+    ['missing priority', { name: 'Editor' }],
+    ['blank name', { name: '  ', priority: 10 }],
+    ['name not string', { name: 1, priority: 10 }],
+    ['name too long', { name: 'n'.repeat(65), priority: 10 }],
+    ['name control char', { name: 'bad\u0001name', priority: 10 }],
+    ['negative priority', { name: 'Editor', priority: -1 }],
+    ['fractional priority', { name: 'Editor', priority: 1.5 }],
+    ['priority not number', { name: 'Editor', priority: '10' }],
+  ]) {
+    res = await call('POST', rolesPath(), body);
+    record(`role create rejects ${label} -> 400`, res.status === 400 && res.json?.error?.code === 'INVALID_INPUT', `got ${res.status}`);
+  }
+  res = await call('POST', rolesPath(), { name: 'Editor', priority: 0 });
+  record('role create duplicate priority -> 409 ROLE_PRIORITY_TAKEN',
+    res.status === 409 && res.json?.error?.code === 'ROLE_PRIORITY_TAKEN', `got ${res.status}`);
+  res = await call('POST', rolesPath(), { name: 'default', priority: 20 });
+  record('role create duplicate name -> 409 ROLE_NAME_TAKEN',
+    res.status === 409 && res.json?.error?.code === 'ROLE_NAME_TAKEN', `got ${res.status}`);
+  res = await call('POST', rolesPath(), { name: 'Nope', priority: 20 }, { cookie: other });
+  record('role create by non-owner -> 404', res.status === 404 && res.json?.error?.code === 'NOT_FOUND', `got ${res.status}`);
+  res = await call('POST', rolesPath(String(Number.MAX_SAFE_INTEGER)), { name: 'Nope', priority: 20 });
+  record('role create on missing repository -> 404', res.status === 404, `got ${res.status}`);
+
+  res = await call('POST', rolesPath(), { name: ' Editor ', priority: 10 });
+  const editorId = res.json?.role?.id;
+  record('role create -> 201 with trimmed name and priority',
+    res.status === 201 && res.json?.role?.name === 'Editor' && res.json.role.priority === 10 &&
+    Number.isSafeInteger(editorId) && Object.keys(res.json.role).sort().join(',') === 'id,name,priority',
+    `got ${res.status}`);
+  res = await call('POST', rolesPath(), { name: 'Editor', priority: 11 });
+  record('role create same name, new priority -> 409 ROLE_NAME_TAKEN',
+    res.status === 409 && res.json?.error?.code === 'ROLE_NAME_TAKEN', `got ${res.status}`);
+  res = await call('POST', rolesPath(), { name: 'Editor2', priority: 10 });
+  record('role create new name, same priority -> 409 ROLE_PRIORITY_TAKEN',
+    res.status === 409 && res.json?.error?.code === 'ROLE_PRIORITY_TAKEN', `got ${res.status}`);
+  res = await call('POST', rolesPath(otherRepoId), { name: 'Editor', priority: 10 }, { cookie: other });
+  record('role create same name and priority in another repository -> 201', res.status === 201, `got ${res.status}`);
+
+  res = await call('PATCH', `${rolesPath()}/${editorId}`, { name: 'Writer' }, { cookie: null });
+  record('role update unauthenticated -> 401', res.status === 401, `got ${res.status}`);
+  res = await call('PATCH', `${rolesPath()}/${editorId}`, { name: 'Writer' }, { origin: 'https://evil.example.com' });
+  record('role update foreign origin -> 403', res.status === 403, `got ${res.status}`);
+  res = await call('PATCH', `${rolesPath()}/${editorId}`, { name: 'Writer' }, { contentType: 'text/plain' });
+  record('role update text/plain -> 415', res.status === 415, `got ${res.status}`);
+  for (const [label, roleId] of [['invalid id', 'abc'], ['missing id', String(Number.MAX_SAFE_INTEGER)]]) {
+    res = await call('PATCH', `${rolesPath()}/${roleId}`, { name: 'Writer' });
+    record(`role update ${label} -> 404`, res.status === 404, `got ${res.status}`);
+  }
+  res = await call('PATCH', `${rolesPath()}/${editorId}`, { name: 'Writer' }, { cookie: other });
+  record('role update by non-owner -> 404', res.status === 404, `got ${res.status}`);
+  const otherRoleId = d1Rows(tmp, `SELECT id FROM roles WHERE repository_id = ${otherRepoId} AND name = 'Editor'`)[0]?.id;
+  res = await call('PATCH', `${rolesPath()}/${otherRoleId}`, { name: 'Writer' });
+  record('role update with a role from another repository -> 404', res.status === 404, `got ${res.status}`);
+  for (const [label, body] of [
+    ['empty body', {}],
+    ['blank name', { name: ' ' }],
+    ['name too long', { name: 'n'.repeat(65) }],
+    ['negative priority', { priority: -1 }],
+    ['fractional priority', { priority: 2.5 }],
+    ['priority not number', { priority: '5' }],
+  ]) {
+    res = await call('PATCH', `${rolesPath()}/${editorId}`, body);
+    record(`role update rejects ${label} -> 400`, res.status === 400 && res.json?.error?.code === 'INVALID_INPUT', `got ${res.status}`);
+  }
+  res = await call('PATCH', `${rolesPath()}/${editorId}`, { priority: byName.default.priority });
+  record('role update duplicate priority -> 409 ROLE_PRIORITY_TAKEN',
+    res.status === 409 && res.json?.error?.code === 'ROLE_PRIORITY_TAKEN', `got ${res.status}`);
+  res = await call('PATCH', `${rolesPath()}/${editorId}`, { name: 'GUEST' });
+  record('role update duplicate name -> 409 ROLE_NAME_TAKEN',
+    res.status === 409 && res.json?.error?.code === 'ROLE_NAME_TAKEN', `got ${res.status}`);
+  for (const [label, role] of [['default', byName.default], ['owner', byName.owner]]) {
+    res = await call('PATCH', `${rolesPath()}/${role.id}`, { name: 'renamed' });
+    record(`role update ${label} -> 409 PROTECTED_ROLE`,
+      res.status === 409 && res.json?.error?.code === 'PROTECTED_ROLE', `got ${res.status}`);
+  }
+  res = await call('PATCH', `${rolesPath()}/${editorId}`, { name: 'Writer' });
+  record('role update name -> 204', res.status === 204 && res.text === '', `got ${res.status}`);
+  res = await call('PATCH', `${rolesPath()}/${editorId}`, { priority: 20 });
+  record('role update priority -> 204', res.status === 204, `got ${res.status}`);
+  res = await list(owner);
+  const edited = res.json?.roles?.find((r) => r.id === editorId);
+  record('role update keeps omitted fields and persists both values',
+    edited?.name === 'Writer' && edited.priority === 20, JSON.stringify(edited));
+  record('rejected role updates left the row unchanged',
+    edited?.name === 'Writer' && edited.priority === 20 &&
+    res.json?.roles?.every((r) => r.name !== 'renamed') &&
+    res.json?.roles?.filter((r) => r.name === 'GUEST').length === 1);
+  await stopWorker();
+
+  // A member without an explicit view row falls through to the private
+  // default (deny); granting the row makes the same member allowed (T10 reuse).
+  sql(`INSERT INTO members (repository_id, user_id) SELECT ${repoId}, id FROM users WHERE email = 'repo-other@example.com'`);
+  sql(`INSERT INTO member_roles (member_id, role_id) SELECT m.id, ${editorId} FROM members m
+    WHERE m.repository_id = ${repoId} AND m.user_id = (SELECT id FROM users WHERE email = 'repo-other@example.com')`);
+  base = await startWorker(tmp);
+  res = await list(other);
+  record('roles list member without view row is denied by the repository default', res.status === 404, `got ${res.status}`);
+  await stopWorker();
+  sql(`INSERT INTO role_permissions (role_id, permission_id, is_allowed)
+    SELECT ${editorId}, id, 1 FROM permissions WHERE key = 'view'`);
+  base = await startWorker(tmp);
+  res = await list(other);
+  record('roles list member with view permission -> 200', res.status === 200 && Array.isArray(res.json?.roles), `got ${res.status}`);
+  await stopWorker();
+  // Restore the shared fixture: the T09 checks below add this member themselves.
+  sql(`DELETE FROM member_roles WHERE member_id IN (SELECT id FROM members
+    WHERE repository_id = ${repoId} AND user_id = (SELECT id FROM users WHERE email = 'repo-other@example.com'))`);
+  sql(`DELETE FROM members WHERE repository_id = ${repoId}
+    AND user_id = (SELECT id FROM users WHERE email = 'repo-other@example.com')`);
+}
+
 // --- Repository creation (T09) ----------------------------------------------
 async function phaseRepositoryCreate() {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-repo-'));
@@ -1219,11 +1378,19 @@ async function phaseRepositoryCreate() {
     }));
 
   await checkRepositorySettings(tmp, repoA.id, ownerPair, otherPair);
+  await checkRepositoryRoles(tmp, repoA.id, repoOther.id, ownerPair, otherPair);
 
   // Mid-batch failure: the whole D1 batch must roll back, not leave rows.
+  // Re-read the live counts: the role checks above add rows to this database.
+  const count = (sql) => d1Rows(tmp, sql)[0]?.n;
   const countsBefore = {
-    repos: repos.length, members: members.length, roles: roles.length,
-    memberRoles: memberRoles.length, dirs: dirs.length, rolePerms: rolePerms.length, requests: requests.length,
+    repos: count('SELECT COUNT(*) AS n FROM repositories'),
+    members: count('SELECT COUNT(*) AS n FROM members'),
+    roles: count('SELECT COUNT(*) AS n FROM roles'),
+    memberRoles: count('SELECT COUNT(*) AS n FROM member_roles'),
+    dirs: count('SELECT COUNT(*) AS n FROM directories'),
+    rolePerms: count('SELECT COUNT(*) AS n FROM role_permissions'),
+    requests: count('SELECT COUNT(*) AS n FROM repository_create_requests'),
   };
   runWrangler(['d1', 'execute', 'allshare-db', '--local', '--persist-to', tmp, '--command',
     "CREATE TRIGGER force_directory_failure BEFORE INSERT ON directories BEGIN SELECT RAISE(ABORT, 'forced'); END"]);
@@ -1232,7 +1399,6 @@ async function phaseRepositoryCreate() {
   res = await repo({ name: 'Rollback Repo', description: '' }, { cookie: ownerPair, key: failKey });
   expectRepo('create with mid-batch failure -> 500 INTERNAL_ERROR', res, 500, 'INTERNAL_ERROR');
   await stopWorker();
-  const count = (sql) => d1Rows(tmp, sql)[0]?.n;
   record('DB: failed create rolled back every row (no partial repository)',
     count('SELECT COUNT(*) AS n FROM repositories') === countsBefore.repos &&
     count('SELECT COUNT(*) AS n FROM members') === countsBefore.members &&
