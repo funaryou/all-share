@@ -16,6 +16,17 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Check whitespace and secrets
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git diff --check "$BASE" HEAD
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o scan.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  scan.tar.gz' | sha256sum -c -
+          tar -xzf scan.tar.gz gitleaks
+          ./gitleaks git --redact "$GITHUB_WORKSPACE"
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
@@ -23,8 +34,11 @@ jobs:
         with:
           bun-version: 1.3.13
       - run: bun install --frozen-lockfile
+      - run: bun audit --audit-level=high
       - run: bun run --cwd apps/web lint
       - run: apps/web/node_modules/.bin/tsc --noEmit -p apps/api
+      - run: node_modules/.bin/wrangler deploy --dry-run
+        working-directory: apps/api
       - run: bun run test:authz
       - run: bun run --cwd apps/web build
       - run: bunx playwright install --with-deps --only-shell chromium
