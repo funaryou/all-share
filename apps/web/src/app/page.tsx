@@ -1,6 +1,7 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { SiteHeader } from "./_components/AuthShell";
+import OwnedRepositories from "./_components/OwnedRepositories";
 import LogoutButton from "./_components/LogoutButton";
 import RetryButton from "./_components/RetryButton";
 
@@ -114,6 +115,7 @@ export default async function Home() {
             <RetryButton />
           </section>
         )}
+        {userName !== null && <OwnedRepositories />}
       </main>
     </div>
   );
