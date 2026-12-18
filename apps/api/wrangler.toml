@@ -9,7 +9,13 @@ database_name = "allshare-db"
 database_id = "local-dev-d1"
 migrations_dir = "migrations"
 
-# R2 バケット（ローカル開発用）
+# 許可 Origin（登録の CSRF 検証に使用）。
+# 未設定時は localhost:3000 / 127.0.0.1:3000 のローカル初期値のみ（コード側）。
+# 本番では実 Web Origin を下記のように設定し、ローカル初期値と置き換えます。
+# [vars]
+# ALLOWED_ORIGINS = "https://example.com"
+
+# R2 バケット（ローカル開発用。T25 の隔離ローカル検証用に設定だけ残す）
 [[r2_buckets]]
 binding = "BUCKET"
 bucket_name = "allshare-bucket"

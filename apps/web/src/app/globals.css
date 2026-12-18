@@ -1,26 +1,329 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --paper: #f7f2e7;
+  --paper-deep: #efe6d3;
+  --surface: #fffdf7;
+  --navy: #0e2a3f;
+  --navy-soft: #24465f;
+  --mint: #37bfa5;
+  --mint-strong: #0e7a63;
+  --mint-tint: #dff3ec;
+  --ink: #1c2b36;
+  --muted: #5b6b76;
+  --line: rgba(14, 42, 63, 0.18);
+  --error: #b42318;
+  --error-bg: #fdf0ee;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html {
+  height: 100%;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  min-height: 100%;
+  color: var(--ink);
+  background-color: var(--paper);
+  /* Ruled-paper surface: faint horizontal rules over the kinari ground. */
+  background-image:
+    radial-gradient(560px 360px at 88% -8%, rgba(55, 191, 165, 0.16), transparent 70%),
+    repeating-linear-gradient(
+      to bottom,
+      transparent 0,
+      transparent 27px,
+      rgba(14, 42, 63, 0.035) 27px,
+      rgba(14, 42, 63, 0.035) 28px
+    );
+  font-family:
+    var(--font-geist-sans), "Hiragino Kaku Gothic ProN", "Hiragino Sans",
+    "Yu Gothic UI", "Yu Gothic", sans-serif;
+}
+
+:focus-visible {
+  outline: 3px solid var(--mint-strong);
+  outline-offset: 2px;
+}
+
+/* --- Shared chrome: modest brand bar on a mint rule --- */
+
+.page-shell {
+  display: flex;
+  min-height: 100dvh;
+  flex-direction: column;
+}
+
+.brand-bar {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  padding: 1.1rem clamp(1.25rem, 5vw, 3.5rem);
+  border-bottom: 1px solid var(--line);
+}
+
+.brand-bar::after {
+  content: "";
+  position: absolute;
+  left: clamp(1.25rem, 5vw, 3.5rem);
+  bottom: -1px;
+  width: 72px;
+  height: 3px;
+  background: var(--mint);
+}
+
+.brand-word {
+  color: var(--navy);
+  font-size: 1.125rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.brand-word .brand-dot {
+  color: var(--mint-strong);
+}
+
+.brand-note {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+/* --- Auth pages: left-aligned form column, navy paper aside on desktop --- */
+
+.auth-main {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.auth-section {
+  width: 100%;
+  max-width: 36rem;
+  justify-self: start;
+  padding: clamp(1.75rem, 6vh, 3.5rem) clamp(1.25rem, 5vw, 3.5rem) 3rem;
+}
+
+.auth-title {
+  color: var(--navy);
+  font-family: Georgia, "Times New Roman", "Hiragino Mincho ProN", serif;
+  font-size: clamp(1.9rem, 4vw, 2.6rem);
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+}
+
+.auth-desc {
+  margin-top: 0.75rem;
+  color: var(--muted);
+  line-height: 1.7;
+}
+
+.auth-aside {
+  display: none;
+}
+
+@media (min-width: 1024px) {
+  .auth-main {
+    grid-template-columns: minmax(26rem, 34rem) minmax(0, 1fr);
+  }
+
+  .auth-section {
+    max-width: none;
+    padding-left: clamp(2.5rem, 5vw, 4.5rem);
+  }
+
+  /* CSS-composed paper sheets on deep navy; decoration only. */
+  .auth-aside {
+    position: relative;
+    display: block;
+    overflow: hidden;
+    background:
+      repeating-linear-gradient(
+        135deg,
+        transparent 0,
+        transparent 26px,
+        rgba(122, 216, 195, 0.07) 26px,
+        rgba(122, 216, 195, 0.07) 27px
+      ),
+      linear-gradient(160deg, var(--navy) 0%, #081a29 100%);
+  }
+
+  .aside-sheet {
+    position: absolute;
+    border: 1.5px solid rgba(213, 243, 236, 0.5);
+    border-radius: 6px;
+    background: rgba(247, 242, 231, 0.06);
+  }
+
+  .aside-sheet-a {
+    top: 16%;
+    left: 12%;
+    width: 46%;
+    height: 34%;
+    transform: rotate(-3deg);
+  }
+
+  .aside-sheet-b {
+    top: 30%;
+    left: 30%;
+    width: 46%;
+    height: 34%;
+    transform: rotate(2deg);
+    border-color: rgba(122, 216, 195, 0.65);
+  }
+
+  .aside-ring {
+    position: absolute;
+    right: -70px;
+    bottom: -70px;
+    width: 260px;
+    height: 260px;
+    border: 2px solid rgba(122, 216, 195, 0.5);
+    border-radius: 9999px;
+  }
+
+  .aside-bar {
+    position: absolute;
+    left: 12%;
+    bottom: 14%;
+    width: 34%;
+    height: 10px;
+    border-radius: 9999px;
+    background: var(--mint);
+  }
+}
+
+/* --- Form fields and actions --- */
+
+.field-label {
+  display: block;
+  margin-bottom: 0.4rem;
+  color: var(--navy);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.field-input {
+  width: 100%;
+  min-height: 48px;
+  border: 1px solid rgba(14, 42, 63, 0.4);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 0.65rem 0.8rem;
+  color: var(--ink);
+  font-size: 1rem;
+  box-shadow: inset 0 1px 2px rgba(14, 42, 63, 0.06);
+}
+
+.field-input:focus {
+  border-color: var(--navy);
+  outline: 3px solid rgba(14, 122, 99, 0.35);
+  outline-offset: 1px;
+}
+
+.field-input[aria-invalid="true"] {
+  border-color: var(--error);
+}
+
+.field-hint {
+  margin-top: 0.35rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.field-error {
+  margin-top: 0.35rem;
+  color: var(--error);
+  font-size: 0.875rem;
+}
+
+.btn-primary {
+  width: 100%;
+  min-height: 52px;
+  border: 1px solid var(--navy);
+  border-radius: 12px;
+  background: var(--navy);
+  color: var(--paper);
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  box-shadow: inset 0 -3px 0 var(--mint);
+  transition: background-color 0.15s ease;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--navy-soft);
+}
+
+.btn-primary:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.btn-secondary {
+  min-height: 48px;
+  border: 1px solid var(--navy);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--navy);
+  font-weight: 700;
+  padding: 0.6rem 1.5rem;
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: var(--mint-tint);
+}
+
+.btn-secondary:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.alert-error {
+  border: 1px solid rgba(180, 35, 24, 0.45);
+  border-radius: 12px;
+  background: var(--error-bg);
+  color: #7a1f16;
+  padding: 0.8rem 1rem;
+  line-height: 1.6;
+}
+
+.notice-success {
+  border: 1px solid rgba(14, 122, 99, 0.45);
+  border-radius: 12px;
+  background: var(--mint-tint);
+  color: var(--navy);
+  padding: 0.8rem 1rem;
+  line-height: 1.6;
+}
+
+.text-link {
+  color: var(--navy);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: var(--mint-strong);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+
+/* --- Home --- */
+
+.home-main {
+  width: 100%;
+  max-width: 48rem;
+  padding: clamp(1.75rem, 6vh, 3.5rem) clamp(1.25rem, 5vw, 3.5rem) 3rem;
+}
+
+.home-card {
+  margin-top: 1.5rem;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--mint);
+  border-radius: 16px;
+  background: var(--surface);
+  padding: 1.5rem;
+  box-shadow: 0 10px 24px rgba(14, 42, 63, 0.08);
 }
