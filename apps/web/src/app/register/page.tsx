@@ -178,6 +178,7 @@ export default function RegisterPage() {
       description="名前、メールアドレス、パスワードを入力してアカウントを作成してください。"
     >
       <form
+        method="post"
         className="mt-8 flex flex-col gap-5"
         noValidate
         aria-busy={submitting}

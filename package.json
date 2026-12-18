@@ -15,6 +15,7 @@
     "test:authz": "bun scripts/test-authz.ts"
   },
   "devDependencies": {
-    "concurrently": "^9.2.1"
+    "concurrently": "^9.2.1",
+    "playwright": "1.61.0"
   }
 }
