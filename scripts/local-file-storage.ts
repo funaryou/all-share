@@ -2,7 +2,7 @@
 // is undecided; this only makes a small-file roundtrip with integrity checks
 // testable in an isolated directory. It is not imported by the Worker.
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 export type StoredObject = { key: string; size: number; sha256: string }
@@ -18,60 +18,52 @@ export class StorageError extends Error {
 const digest = (data: Uint8Array) => createHash('sha256').update(data).digest('hex')
 
 const isMissing = (e: unknown) => (e as { code?: string }).code === 'ENOENT'
-const exists = (p: string) => stat(p).then(() => true, (e) => {
-  if (isMissing(e)) return false
-  throw e
-})
 
 export function createLocalFileStorage(root: string) {
   const rootPath = path.resolve(root)
-  const objectPath = (key: string, suffix = '') => {
+  // Isolated-directory assumption: nothing else may change entries under root
+  // (symlinks included) while this storage runs. Revisit for the real backend.
+  const objectPath = (key: string) => {
     // Keys are opaque relative names; a key must never escape the root.
     if (!key || path.isAbsolute(key) || key.split('/').some((s) => s === '' || s === '.' || s === '..')) {
       throw new StorageError('INVALID_KEY')
     }
-    const resolved = path.resolve(rootPath, key + suffix)
+    const resolved = path.resolve(rootPath, key)
     if (!resolved.startsWith(rootPath + path.sep)) throw new StorageError('INVALID_KEY')
     return resolved
   }
-  const metaPath = (key: string) => objectPath(key, '.meta.json')
 
   async function put(key: string, data: Uint8Array): Promise<StoredObject> {
     const target = objectPath(key)
-    const meta = metaPath(key)
     await mkdir(path.dirname(target), { recursive: true })
-    // Write beside the target and rename so a crash never leaves a readable partial object.
-    const temp = `${target}.${randomUUID()}.tmp`
-    await writeFile(temp, data)
-    await rename(temp, target)
     const stored = { key, size: data.byteLength, sha256: digest(data) }
-    await writeFile(meta, JSON.stringify(stored))
+    // Metadata and data share one file, committed by a single rename, so readers
+    // see either the old object or the new one and a key can never shadow another.
+    // The header is one JSON line; JSON.stringify never emits a raw newline.
+    const temp = `${target}.${randomUUID()}.tmp`
+    await writeFile(temp, Buffer.concat([Buffer.from(JSON.stringify(stored) + '\n'), data]))
+    await rename(temp, target)
     return stored
   }
 
   async function get(key: string): Promise<Uint8Array> {
     const target = objectPath(key)
-    let metaText: string
+    let file: Buffer
     try {
-      metaText = await readFile(metaPath(key), 'utf8')
+      file = await readFile(target)
     } catch (e) {
-      if (!isMissing(e)) throw e
-      // No metadata: either absent, or an interrupted write left data behind.
-      throw new StorageError(await exists(target) ? 'CORRUPTED' : 'NOT_FOUND')
+      if (isMissing(e)) throw new StorageError('NOT_FOUND')
+      throw e
     }
+    const headerEnd = file.indexOf(0x0a)
+    if (headerEnd < 0) throw new StorageError('CORRUPTED')
     let stored: StoredObject
     try {
-      stored = JSON.parse(metaText)
+      stored = JSON.parse(file.subarray(0, headerEnd).toString('utf8'))
     } catch {
       throw new StorageError('CORRUPTED')
     }
-    let data: Uint8Array
-    try {
-      data = await readFile(target)
-    } catch (e) {
-      if (isMissing(e)) throw new StorageError('CORRUPTED')
-      throw e
-    }
+    const data = file.subarray(headerEnd + 1)
     if (stored?.key !== key || stored.size !== data.byteLength || stored.sha256 !== digest(data)) {
       throw new StorageError('CORRUPTED')
     }

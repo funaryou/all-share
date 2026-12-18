@@ -3,12 +3,15 @@
 // Every write goes to a fresh OS temp directory, removed at the end.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createLocalFileStorage, StorageError } from './local-file-storage'
 
-const root = await mkdtemp(path.join(os.tmpdir(), 'allshare-files-'))
+// A dedicated parent keeps the escape check independent of the OS temp directory.
+const parent = await mkdtemp(path.join(os.tmpdir(), 'allshare-files-'))
+const root = path.join(parent, 'root')
+await mkdir(root)
 const storage = createLocalFileStorage(root)
 
 let failures = 0
@@ -57,31 +60,51 @@ try {
     await rejects(storage.get('missing.txt'), 'NOT_FOUND')
   })
 
+  await check('a key that looks like metadata does not collide with another object', async () => {
+    const original = new TextEncoder().encode('original')
+    const colliding = new TextEncoder().encode('collision')
+    await storage.put('note.txt', original)
+    await storage.put('note.txt.meta.json', colliding)
+    assert.deepEqual(await storage.get('note.txt'), original)
+    assert.deepEqual(await storage.get('note.txt.meta.json'), colliding)
+  })
+
+  await check('concurrent overwrites never mix data from one write with metadata from another', async () => {
+    for (let i = 0; i < 50; i += 1) {
+      const a = bytes(4096, i)
+      const b = bytes(4096, i + 128)
+      await Promise.all([storage.put('race.bin', a), storage.put('race.bin', b)])
+      const got = await storage.get('race.bin')
+      assert.ok(Buffer.compare(Buffer.from(got), Buffer.from(a)) === 0 || Buffer.compare(Buffer.from(got), Buffer.from(b)) === 0)
+    }
+  })
+
   await check('flipped byte is detected as CORRUPTED', async () => {
     const data = bytes(64, 1)
     await storage.put('bad/byte.bin', data)
     const target = path.join(root, 'bad/byte.bin')
     const tampered = await readFile(target)
-    tampered[10] ^= 0xff
+    tampered[tampered.length - 1] ^= 0xff // data is stored last
     await writeFile(target, tampered)
     await rejects(storage.get('bad/byte.bin'), 'CORRUPTED')
   })
 
   await check('truncated file is detected as CORRUPTED', async () => {
     await storage.put('bad/short.bin', bytes(100, 2))
-    await truncate(path.join(root, 'bad/short.bin'), 50)
+    const target = path.join(root, 'bad/short.bin')
+    await truncate(target, (await stat(target)).size - 50)
     await rejects(storage.get('bad/short.bin'), 'CORRUPTED')
   })
 
   await check('tampered metadata is detected as CORRUPTED', async () => {
     await storage.put('bad/meta.txt', new TextEncoder().encode('meta'))
-    await writeFile(path.join(root, 'bad/meta.txt.meta.json'), '{"key":"bad/meta.txt","size":4,"sha256":"00"}')
+    await writeFile(path.join(root, 'bad/meta.txt'), '{"key":"bad/meta.txt","size":4,"sha256":"00"}\nmeta')
     await rejects(storage.get('bad/meta.txt'), 'CORRUPTED')
   })
 
-  await check('missing metadata with data present is CORRUPTED', async () => {
+  await check('a header without data is CORRUPTED', async () => {
     await storage.put('bad/orphan.txt', new TextEncoder().encode('orphan'))
-    await rm(path.join(root, 'bad/orphan.txt.meta.json'))
+    await writeFile(path.join(root, 'bad/orphan.txt'), '{"key":"bad/orphan.txt","size":6,"sha256":"00"}\n')
     await rejects(storage.get('bad/orphan.txt'), 'CORRUPTED')
   })
 
@@ -90,10 +113,10 @@ try {
       await rejects(storage.put(key, new Uint8Array(1)), 'INVALID_KEY')
       await rejects(storage.get(key), 'INVALID_KEY')
     }
-    await assert.rejects(readFile(path.join(root, '..', 'escape')))
+    await assert.rejects(readFile(path.join(parent, 'escape')))
   })
 } finally {
-  await rm(root, { recursive: true, force: true })
+  await rm(parent, { recursive: true, force: true })
 }
 
 if (failures > 0) {
