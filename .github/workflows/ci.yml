@@ -40,6 +40,7 @@ jobs:
       - run: node_modules/.bin/wrangler deploy --dry-run
         working-directory: apps/api
       - run: bun run test:authz
+      - run: bun run test:files
       - run: bun run --cwd apps/web build
       - run: bunx playwright install --with-deps --only-shell chromium
       - name: Browser authentication with a fresh local database
