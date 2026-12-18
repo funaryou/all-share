@@ -1207,11 +1207,50 @@ async function phaseRepositoryCreate() {
         WHERE r.repository_id = ${id} AND r.name = 'test' AND p.key = 'view';
     `]);
   }
+  runWrangler(['d1', 'execute', 'allshare-db', '--local', '--persist-to', tmp, '--command', `
+    INSERT INTO directories (repository_id, parent_id, name) VALUES
+      (${repoPublic.id}, ${repoPublic.rootDirectoryId}, 'b'),
+      (${repoPublic.id}, ${repoPublic.rootDirectoryId}, 'a');
+    INSERT INTO directories (repository_id, parent_id, name)
+      SELECT repository_id, id, 'nested' FROM directories WHERE repository_id = ${repoPublic.id} AND name = 'a';
+  `]);
   base = await startWorker(tmp);
   res = await detail(repoA.id, otherPair);
   record('member role grants private detail without making it public',
     res.status === 200 && res.json?.repository?.isAllowed === false);
   expectRepo('member role denies public detail', await detail(repoPublic.id, otherPair), 404, 'NOT_FOUND');
+  const children = (repo, cookie, query = '', directoryId = repo.rootDirectoryId) => request(base, {
+    path: `/api/repositories/${repo.id}/directories/${directoryId}/children${query}`,
+    headers: cookie ? { Cookie: cookie } : {},
+  });
+  const notFound = await children(repoA);
+  expectRepo('private children hidden', notFound, 404, 'NOT_FOUND');
+  for (const response of [
+    await children(repoPublic, otherPair),
+    await children(repoPublic, null, '', repoA.rootDirectoryId),
+    await children(repoPublic, null, '', '1e0'),
+    await children(repoPublic, null, '', Number.MAX_SAFE_INTEGER),
+  ]) {
+    record('children denied, invalid or outside repository indistinguishable from missing',
+      response.status === 404 && response.text === notFound.text && response.headers['cache-control'] === 'no-store');
+  }
+  for (const query of ['limit=0', 'limit=101', 'limit=1&limit=2', 'limit=', 'cursor=', 'cursor=1&cursor=2',
+    'cursor=abc', `cursor=${repoA.rootDirectoryId}`]) {
+    expectRepo(`children reject ${query}`, await children(repoPublic, null, '?' + query), 400, 'INVALID_INPUT');
+  }
+  const empty = await children(repoA, otherPair);
+  record('granted member sees an empty private folder', empty.status === 200 &&
+    empty.json?.directories?.length === 0 && empty.json?.contents?.length === 0 && empty.json?.nextCursor === null);
+  const first = await children(repoPublic, null, '?limit=1');
+  const head = first.json?.directories?.[0];
+  record('public first page has one folder with children', first.status === 200 &&
+    first.headers['cache-control'] === 'no-store' && first.json?.directories?.length === 1 &&
+    head?.name === 'a' && head.hasChildren === true && first.json.nextCursor === String(head.id));
+  const second = await children(repoPublic, ownerPair, '?limit=1&cursor=' + first.json?.nextCursor);
+  const tail = second.json?.directories?.[0];
+  record('owner second page ends without repeating the first page', second.status === 200 &&
+    second.json?.directories?.length === 1 && tail?.name === 'b' && tail.hasChildren === false &&
+    second.json.nextCursor === null);
   await stopWorker();
 }
 
