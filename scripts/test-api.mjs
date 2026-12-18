@@ -1005,6 +1005,32 @@ async function phaseRepositoryCreate() {
   res = await repo({ name: 'Public Repo', description: 'public one', isAllowed: true }, { cookie: ownerPair });
   expectRepo('create public (isAllowed true) -> 201', res, 201);
   const repoPublic = res.json;
+  const detail = (id, cookie) => request(base, {
+    path: `/api/repositories/${id}`,
+    headers: cookie ? { Cookie: cookie } : {},
+  });
+  const hidden = await detail(repoA.id);
+  expectRepo('anonymous private detail -> 404', hidden, 404, 'NOT_FOUND');
+  for (const [label, response] of [
+    ['other user', await detail(repoA.id, otherPair)],
+    ['missing', await detail(Number.MAX_SAFE_INTEGER)],
+    ['invalid ID', await detail('1e0')],
+    ['unsafe ID', await detail('9007199254740992')],
+  ]) {
+    record(`detail ${label} indistinguishable from hidden repo`, response.status === 404 &&
+      response.headers['cache-control'] === 'no-store' && response.text === hidden.text);
+  }
+  for (const [created, cookie, isAllowed] of [[repoA, ownerPair, false], [repoPublic, null, true]]) {
+    const response = await detail(created.id, cookie);
+    const item = response.json?.repository;
+    record(`detail ${cookie ? 'owner private' : 'anonymous public'} returns only basic fields`,
+      response.status === 200 && response.headers['cache-control'] === 'no-store' &&
+      item?.id === created.id && item.rootDirectoryId === created.rootDirectoryId &&
+      item.name === created.name && item.description === created.description &&
+      item.isAllowed === isAllowed && Number.isFinite(Date.parse(item.createdAt)) &&
+      Number.isFinite(Date.parse(item.updatedAt)) &&
+      Object.keys(item).sort().join(',') === 'createdAt,description,id,isAllowed,name,rootDirectoryId,updatedAt');
+  }
   res = await repo({ name: 'Null Repo', description: 'null flag', isAllowed: null }, { cookie: ownerPair });
   expectRepo('create isAllowed null -> 201 (private)', res, 201);
 
@@ -1167,6 +1193,26 @@ async function phaseRepositoryCreate() {
     count('SELECT COUNT(*) AS n FROM repository_create_requests') === countsBefore.requests &&
     d1Rows(tmp, `SELECT COUNT(*) AS n FROM repository_create_requests WHERE idempotency_key = '${failKey}'`)[0]?.n === 0);
   runWrangler(['d1', 'execute', 'allshare-db', '--local', '--persist-to', tmp, '--command', 'DROP TRIGGER force_directory_failure']);
+
+  // Same member, opposite overrides in two repositories.
+  for (const [id, allow] of [[repoA.id, 1], [repoPublic.id, 0]]) {
+    runWrangler(['d1', 'execute', 'allshare-db', '--local', '--persist-to', tmp, '--command', `
+      INSERT INTO members (repository_id, user_id) VALUES (${id}, ${otherId});
+      INSERT INTO roles (repository_id, name, priority) VALUES (${id}, 'test', 10);
+      INSERT INTO member_roles (member_id, role_id)
+        SELECT m.id, r.id FROM members m JOIN roles r ON r.repository_id = m.repository_id
+        WHERE m.repository_id = ${id} AND m.user_id = ${otherId} AND r.name = 'test';
+      INSERT INTO role_permissions (role_id, permission_id, is_allowed)
+        SELECT r.id, p.id, ${allow} FROM roles r CROSS JOIN permissions p
+        WHERE r.repository_id = ${id} AND r.name = 'test' AND p.key = 'view';
+    `]);
+  }
+  base = await startWorker(tmp);
+  res = await detail(repoA.id, otherPair);
+  record('member role grants private detail without making it public',
+    res.status === 200 && res.json?.repository?.isAllowed === false);
+  expectRepo('member role denies public detail', await detail(repoPublic.id, otherPair), 404, 'NOT_FOUND');
+  await stopWorker();
 }
 
 // --- Access-control DB invariants (T10) -------------------------------------
