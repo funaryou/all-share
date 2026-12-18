@@ -1,3 +1,4 @@
+import { visibleChildDirectories } from './directory-children'
 import { Hono } from 'hono'
 import type { Context } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
@@ -652,13 +653,12 @@ type RepositoryViewRow = {
   view: number | null
 }
 
-app.get('/api/repositories/:repositoryId', async (c) => {
-  c.header('Cache-Control', 'no-store')
-  const notFound = () => error(c, 404, 'NOT_FOUND', 'Repository not found')
-  const raw = c.req.param('repositoryId')
+function positiveId(raw: string): number | null {
   const id = Number(raw)
-  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(id)) return notFound()
+  return /^[1-9][0-9]*$/.test(raw) && Number.isSafeInteger(id) ? id : null
+}
 
+async function readableRepository(c: Ctx, id: number) {
   const actorId = await authenticatedUserId(c)
   // Read the default and assigned roles with the data they protect in one snapshot.
   const { results } = await c.env.DB.prepare(`
@@ -677,14 +677,51 @@ app.get('/api/repositories/:repositoryId', async (c) => {
     ))
   `).bind(id, actorId).all<RepositoryViewRow>()
   const base = results.find(row => row.roleName === 'default')
-  if (!base) return notFound()
-  const allowed = resolveRepositoryAccess(actorId, base.ownerId, {
+  if (!base) return null
+  const target = {
     defaultRoleId: base.roleId,
     memberRoles: results.filter(row => row !== base).map(row => ({ id: row.roleId, priority: row.priority })),
     locations: [results.filter(row => row.view !== null).map(row => ({ roleId: row.roleId, isAllowed: row.view === 1 }))],
-  })
-  if (!allowed) return notFound()
+  }
+  if (!resolveRepositoryAccess(actorId, base.ownerId, target)) return null
+  return { actorId, base, target }
+}
 
+app.get('/api/repositories/:repositoryId/directories/:directoryId/children', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const notFound = () => error(c, 404, 'NOT_FOUND', 'Directory not found')
+  const directoryId = positiveId(c.req.param('directoryId'))
+  const repositoryId = positiveId(c.req.param('repositoryId'))
+  if (!directoryId || !repositoryId) return notFound()
+  const repository = await readableRepository(c, repositoryId)
+  if (!repository) return notFound()
+
+  const exists = await c.env.DB.prepare('SELECT 1 FROM directories WHERE repository_id = ? AND id = ?')
+    .bind(repositoryId, directoryId).first()
+  if (!exists) return notFound()
+
+  const invalid = () => error(c, 400, 'INVALID_INPUT', 'Invalid limit or cursor')
+  const { limit, cursor } = c.req.queries()
+  if (limit && (limit.length !== 1 || !positiveId(limit[0]))) return invalid()
+  if (cursor && cursor.length !== 1) return invalid()
+
+  try {
+    const page = await visibleChildDirectories(c.env.DB, repositoryId, directoryId,
+      repository.actorId, repository.base.ownerId, repository.target, new Map(),
+      { limit: limit ? Number(limit[0]) : undefined, cursor: cursor?.[0] })
+    return c.json({ ...page, contents: [] })
+  } catch (e) {
+    if (e instanceof RangeError) return invalid()
+    throw e
+  }
+})
+
+app.get('/api/repositories/:repositoryId', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const id = positiveId(c.req.param('repositoryId'))
+  const repository = id && await readableRepository(c, id)
+  if (!repository) return error(c, 404, 'NOT_FOUND', 'Repository not found')
+  const { base } = repository
   const { rootDirectoryId, name, description, createdAt, updatedAt } = base
   return c.json({ repository: { id, rootDirectoryId, name, description, createdAt, updatedAt, isAllowed: base.view === 1 } })
 })

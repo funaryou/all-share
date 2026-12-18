@@ -46,6 +46,7 @@ db.exec(`
 `)
 const pageOne = await list(null, 1, { limit: 2 })
 assert.deepEqual(pageOne.directories.map(d => d.id), [2, 6])
+assert.deepEqual(pageOne.directories.map(d => d.hasChildren), [true, false])
 assert.equal(pageOne.nextCursor, '6')
 const pageTwo = await list(null, 1, { limit: 2, cursor: pageOne.nextCursor })
 assert.deepEqual(pageTwo.directories.map(d => d.id), [8, 7])

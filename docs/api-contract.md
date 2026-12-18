@@ -84,6 +84,13 @@ API 草案に反映したパスと型の修正です。
 - 成功時は `200` で `repository` に `id`、`rootDirectoryId`、`name`、`description`（未設定は空文字列）、`createdAt`、`updatedAt`、`isAllowed` を返します。`isAllowed` は default の view が許可なら true（公開）です。非公開でも所有者や許可されたメンバーは取得できます。
 - メンバーとロールの一覧は詳細応答に含めず、T21に分離します。
 
+## フォルダ直下一覧（T13c）
+
+- `GET /api/repositories/{repositoryId}/directories/{directoryId}/children` は認証任意です。ルートにも実IDを指定します。現時点ではリポジトリの閲覧権限を継承します。ID不正・対象なし・別リポジトリ・閲覧不可は一律 `404 NOT_FOUND` です。応答は `Cache-Control: no-store` です。
+- 成功時は `200` で `directories`（各項目は `id`、`name`、`updatedAt`、`hasChildren`）、`contents`、`nextCursor` を返します。空のときは空配列と null です。投稿連携前は `contents` が常に空で、`hasChildren` は直下の子フォルダの有無です。T20で個別権限を導入するときは閲覧可能な子だけを数えます。
+- フォルダを先に、名前のUnicodeコードポイント昇順、同名はID昇順で返します。`limit` は閲覧できるフォルダと投稿の合計件数で、既定30、最大100の正の整数です。続きがある場合は前ページ末尾のフォルダID文字列を `cursor` として渡します。続きがなければ `nextCursor` は null です。ページ間の改名による並び順の変更は反映されます。
+- `limit`・`cursor` の不正、空文字列、重複指定は `400 INVALID_INPUT` です。指定フォルダの直下にないIDも無効なカーソルです。
+
 ## 不足している機能とタスク対応
 
 | 不足している機能 | 対応タスク |
@@ -102,7 +109,7 @@ API 草案に反映したパスと型の修正です。
 
 ## 未確定事項
 
-- T04 で決定済み: サーバー管理セッション（DB のダイジェスト管理）+ Cookie 方式の準備、Argon2id 保存、登録の実装パス・検証・エラー、Web と API は T07 で同一オリジン `/api` リバースプロキシ接続。フォルダ優先とページ上限は T13 で決定します。
+- T04 で決定済み: サーバー管理セッション（DB のダイジェスト管理）+ Cookie 方式の準備、Argon2id 保存、登録の実装パス・検証・エラー、Web と API は T07 で同一オリジン `/api` リバースプロキシ接続。フォルダ優先とページ上限は T13c で決定しました。
 - T06 で決定済み: 現在ユーザーの実装パス（`/api/auth/me` と草案の `/api/auth/me/` のみ）、本人のみの応答項目、未設定値の空文字列、認証失敗の統一 `401` と `no-store`、1文の UPDATE による期限判定と `last_used_at` 更新。登録・ログイン応答との表記統一は未確定のままです。
 - T09 で決定済み: `POST /api/repositories` の実装パス、UUID の `Idempotency-Key`（actor 別に一意）、`isAllowed` の未指定または `null` は非公開、公開は `default` の `view` 許可、`GUEST` の初期拒否、owner/default/GUEST/ルートの一体作成。再送記録の保持期間と掃除は未確定です。
 - T10 で決定済み: 権限判定の評価順（投稿 → フォルダ階層 → リポジトリ）、場所ごとの priority 昇順評価と最初の明示行での確定、未定義時の `default` 評価、どこにもなければ拒否、`owner_id` による owner 保護。フォルダ・投稿の個別権限の保存形式は T20 で決定します。
