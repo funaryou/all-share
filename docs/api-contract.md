@@ -90,6 +90,13 @@ API 草案に反映したパスと型の修正です。
 - 成功時は `200` で `repository` に `id`、`rootDirectoryId`、`name`、`description`（未設定は空文字列）、`createdAt`、`updatedAt`、`isAllowed` を返します。`isAllowed` は default の view が許可なら true（公開）です。非公開でも所有者や許可されたメンバーは取得できます。
 - メンバーとロールの一覧は詳細応答に含めず、T21に分離します。
 
+## スター（T43 実装済み）
+
+- 付与・解除: `PATCH /api/repositories/{repositoryId}/star`。認証必須で、登録・リポジトリ作成と同じ `Origin`・`Content-Type: application/json`・本文サイズの制限を適用します。要求は `{ "starred": boolean }` で望む状態を明示します（トグルではありません）。同じ要求の再送は同じ状態のまま `204` を返します。
+- 対象の閲覧権限（T10 の判定）がない場合、存在しない・ID不正の場合と同じ `404 NOT_FOUND` です。未認証は `401 UNAUTHORIZED`、`starred` が真偽値でない場合は `400 INVALID_INPUT` です。
+- 一覧: `GET /api/stars`。認証必須で、草案どおり `{ "projects": [{ "id": number }] }`（リポジトリID）を返します。現在閲覧権限のある対象だけを含め、権限を失ったスターは一覧から外れます（スター行は保持し、権限が戻れば再び出ます）。0件は `200` と空配列、未認証は `401 UNAUTHORIZED` です。成功・失敗とも `Cache-Control: no-store` を付けます。
+- 保存: `stars (user_id, repository_id)` の複合主キーです（`0006_stars.sql`）。再送しても行が増えないことをDBで保証します。
+
 ## 不足している機能とタスク対応
 
 | 不足している機能 | 対応タスク |

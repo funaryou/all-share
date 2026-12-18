@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import RetryButton from "./RetryButton";
+import { fetchStarredIds, updateStar } from "./stars";
 
 type Repository = { id: number; name: string };
 
@@ -16,6 +17,38 @@ type Detail = { description: string; isAllowed: boolean; updatedAt: string };
 
 function RepositoryDetail({ id }: { id: number }) {
   const [detail, setDetail] = useState<Detail | string>();
+  const [starred, setStarred] = useState<boolean>();
+  const [starSaving, setStarSaving] = useState(false);
+  const [starError, setStarError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      try {
+        const ids = await fetchStarredIds(controller.signal);
+        if (!controller.signal.aborted) setStarred(ids.includes(id));
+      } catch {
+        if (!controller.signal.aborted) setStarError("スターの状態を取得できませんでした。");
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [id]);
+
+  async function toggleStar() {
+    if (starred === undefined || starSaving) return;
+    const next = !starred;
+    setStarSaving(true);
+    setStarError("");
+    try {
+      await updateStar(id, next);
+      setStarred(next);
+    } catch {
+      setStarError("スターを更新できませんでした。もう一度お試しください。");
+    } finally {
+      setStarSaving(false);
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -54,6 +87,16 @@ function RepositoryDetail({ id }: { id: number }) {
         {detail.isAllowed ? "公開" : "非公開"} · 更新日{" "}
         <time dateTime={detail.updatedAt}>{new Date(detail.updatedAt).toLocaleDateString("ja-JP")}</time>
       </p>
+      <button
+        type="button"
+        className="btn-secondary mt-3"
+        aria-pressed={starred === true}
+        disabled={starred === undefined || starSaving}
+        onClick={toggleStar}
+      >
+        {starSaving ? "更新中…" : starred ? "スターを外す" : "スターを付ける"}
+      </button>
+      {starError && <p role="alert" className="field-error mt-2">{starError}</p>}
     </div>
   );
 }

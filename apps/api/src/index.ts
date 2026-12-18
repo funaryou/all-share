@@ -652,6 +652,43 @@ type RepositoryViewRow = {
   view: number | null
 }
 
+// The default and assigned roles of one repository, with their explicit view
+// rows. Shared by repository detail and star routes so both decide access the
+// same way. Returns null when the repository has no default role (not found).
+type RepositoryAccessRow = {
+  ownerId: number
+  roleId: number
+  roleName: string
+  priority: number
+  view: number | null
+}
+
+function repositoryAccessAllowed(actorId: number | null, rows: RepositoryAccessRow[]): boolean | null {
+  const base = rows.find((row) => row.roleName === 'default')
+  if (!base) return null
+  return resolveRepositoryAccess(actorId, base.ownerId, {
+    defaultRoleId: base.roleId,
+    memberRoles: rows.filter((row) => row !== base).map((row) => ({ id: row.roleId, priority: row.priority })),
+    locations: [rows.filter((row) => row.view !== null).map((row) => ({ roleId: row.roleId, isAllowed: row.view === 1 }))],
+  })
+}
+
+async function loadRepositoryAccess(db: D1Database, repositoryId: number, actorId: number | null): Promise<boolean | null> {
+  const { results } = await db.prepare(`
+    SELECT r.owner_id AS ownerId, role.id AS roleId, role.name AS roleName,
+           role.priority, rp.is_allowed AS view
+    FROM repositories r
+    JOIN roles role ON role.repository_id = r.id
+    LEFT JOIN role_permissions rp ON rp.role_id = role.id
+      AND rp.permission_id = (SELECT id FROM permissions WHERE key = 'view')
+    WHERE r.id = ? AND (role.name = 'default' OR role.id IN (
+      SELECT mr.role_id FROM members m JOIN member_roles mr ON mr.member_id = m.id
+      WHERE m.repository_id = r.id AND m.user_id = ?
+    ))
+  `).bind(repositoryId, actorId).all<RepositoryAccessRow>()
+  return repositoryAccessAllowed(actorId, results)
+}
+
 app.get('/api/repositories/:repositoryId', async (c) => {
   c.header('Cache-Control', 'no-store')
   const notFound = () => error(c, 404, 'NOT_FOUND', 'Repository not found')
@@ -677,16 +714,91 @@ app.get('/api/repositories/:repositoryId', async (c) => {
     ))
   `).bind(id, actorId).all<RepositoryViewRow>()
   const base = results.find(row => row.roleName === 'default')
-  if (!base) return notFound()
-  const allowed = resolveRepositoryAccess(actorId, base.ownerId, {
-    defaultRoleId: base.roleId,
-    memberRoles: results.filter(row => row !== base).map(row => ({ id: row.roleId, priority: row.priority })),
-    locations: [results.filter(row => row.view !== null).map(row => ({ roleId: row.roleId, isAllowed: row.view === 1 }))],
-  })
-  if (!allowed) return notFound()
+  if (!base || repositoryAccessAllowed(actorId, results) !== true) return notFound()
 
   const { rootDirectoryId, name, description, createdAt, updatedAt } = base
   return c.json({ repository: { id, rootDirectoryId, name, description, createdAt, updatedAt, isAllowed: base.view === 1 } })
+})
+
+// --- Stars (T43) ------------------------------------------------------------
+
+// The draft contract returns only repository ids: GET stars/ ->
+// { projects: [{ id }] }. Details come from the existing repository route.
+
+type StarredRepositoryRow = RepositoryAccessRow & {
+  repositoryId: number
+}
+
+app.get('/api/stars', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const actorId = await authenticatedUserId(c)
+  if (actorId === null) return error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+
+  // One snapshot of every starred repository with the roles that decide view.
+  // Rows whose access is now denied are dropped from the list below; the star
+  // itself stays so it reappears if view access is restored.
+  const { results } = await c.env.DB.prepare(`
+    SELECT s.repository_id AS repositoryId, r.owner_id AS ownerId,
+           role.id AS roleId, role.name AS roleName, role.priority, rp.is_allowed AS view
+    FROM stars s
+    JOIN repositories r ON r.id = s.repository_id
+    JOIN roles role ON role.repository_id = r.id
+    LEFT JOIN role_permissions rp ON rp.role_id = role.id
+      AND rp.permission_id = (SELECT id FROM permissions WHERE key = 'view')
+    WHERE s.user_id = ? AND (role.name = 'default' OR role.id IN (
+      SELECT mr.role_id FROM members m JOIN member_roles mr ON mr.member_id = m.id
+      WHERE m.repository_id = r.id AND m.user_id = ?
+    ))
+    ORDER BY r.updated_at DESC, r.id DESC
+  `).bind(actorId, actorId).all<StarredRepositoryRow>()
+
+  const byRepository = new Map<number, StarredRepositoryRow[]>()
+  for (const row of results) {
+    const rows = byRepository.get(row.repositoryId) ?? []
+    rows.push(row)
+    byRepository.set(row.repositoryId, rows)
+  }
+  const projects = [...byRepository]
+    .filter(([, rows]) => repositoryAccessAllowed(actorId, rows) === true)
+    .map(([id]) => ({ id }))
+  return c.json({ projects })
+})
+
+app.patch('/api/repositories/:repositoryId/star', async (c) => {
+  if (!isAllowedOrigin(c)) return error(c, 403, 'ORIGIN_NOT_ALLOWED', 'Origin is not allowed')
+  if (c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    return error(c, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json')
+  }
+  const actorId = await authenticatedUserId(c)
+  if (actorId === null) return error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+  const raw = c.req.param('repositoryId')
+  const id = Number(raw)
+  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(id)) return c.notFound()
+
+  const parsed = await readJsonObject(c)
+  if ('error' in parsed) return parsed.error
+  const { starred } = parsed.body
+  if (typeof starred !== 'boolean') return error(c, 400, 'INVALID_INPUT', 'starred must be a boolean')
+
+  // Same 404 for absent and not-viewable repositories, like repository detail.
+  if (await loadRepositoryAccess(c.env.DB, id, actorId) !== true) return c.notFound()
+
+  try {
+    if (starred) {
+      // Explicit desired state: a resend conflicts with the primary key and
+      // changes nothing, so it can never toggle the star off.
+      await c.env.DB.prepare(
+        'INSERT INTO stars (user_id, repository_id) VALUES (?, ?) ON CONFLICT DO NOTHING',
+      ).bind(actorId, id).run()
+    } else {
+      await c.env.DB.prepare(
+        'DELETE FROM stars WHERE user_id = ? AND repository_id = ?',
+      ).bind(actorId, id).run()
+    }
+    return c.body(null, 204)
+  } catch {
+    return error(c, 500, 'INTERNAL_ERROR', 'Star update failed')
+  }
 })
 
 // --- Repository creation (T09) ----------------------------------------------

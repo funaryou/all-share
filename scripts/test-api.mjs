@@ -1265,6 +1265,152 @@ async function phaseRepositoryCreate() {
   await stopWorker();
 }
 
+// --- Stars (T43) -------------------------------------------------------------
+async function phaseStars() {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-stars-'));
+  tmps.add(tmp);
+  runWrangler(['d1', 'migrations', 'apply', 'allshare-db', '--local', '--persist-to', tmp]);
+  const base = await startWorker(tmp);
+  console.log('ok worker ready (stars)');
+
+  const registerUser = async (user, email, password) => {
+    const res = await register(base, { user, email, password, checkPassword: password });
+    expectRegister(`stars phase: register ${user} -> 201`, res, 201);
+    return res.json?.user?.id;
+  };
+  const loginUser = async (email, password) => {
+    const res = await login(base, { email, password });
+    record(`stars phase: login ${email} -> 200`, res.status === 200, `got ${res.status}`);
+    return cookiePairOf(res);
+  };
+  const createRepo = (cookie, body) => request(base, {
+    method: 'POST', path: '/api/repositories',
+    headers: { Origin: ORIGIN_LOCAL, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID(), Cookie: cookie },
+    body: JSON.stringify(body),
+  });
+  const star = (cookie, id, body, opts = {}) => request(base, {
+    method: 'PATCH', path: `/api/repositories/${id}/star`,
+    headers: {
+      ...(opts.origin === null ? {} : { Origin: opts.origin ?? ORIGIN_LOCAL }),
+      ...(opts.contentType === null ? {} : { 'Content-Type': opts.contentType ?? 'application/json' }),
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    body: opts.rawBody ?? JSON.stringify(body),
+  });
+  const starList = (cookie) => request(base, {
+    path: '/api/stars',
+    headers: cookie ? { Cookie: cookie } : {},
+  });
+  const setVisibility = (cookie, id, isAllowed) => request(base, {
+    method: 'PATCH', path: `/api/repositories/${id}`,
+    headers: { Origin: ORIGIN_LOCAL, 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ isAllowed }),
+  });
+  const projectIds = (res) => (res.json?.projects ?? []).map((p) => p.id);
+
+  await registerUser('Star Owner', 'star-owner@example.com', PW.repoOwner);
+  const otherId = await registerUser('Star Other', 'star-other@example.com', PW.repoOther);
+  const ownerPair = await loginUser('star-owner@example.com', PW.repoOwner);
+  const otherPair = await loginUser('star-other@example.com', PW.repoOther);
+
+  let res = await starList();
+  record('stars list unauthenticated -> 401 UNAUTHORIZED',
+    res.status === 401 && res.json?.error?.code === 'UNAUTHORIZED', `got ${res.status}`);
+  res = await starList(ownerPair);
+  record('stars list empty -> 200 with empty projects array',
+    res.status === 200 && res.headers['cache-control'] === 'no-store' &&
+    Array.isArray(res.json?.projects) && res.json.projects.length === 0, `got ${res.status}`);
+
+  res = await createRepo(ownerPair, { name: 'Star Private', description: '' });
+  record('stars phase: create private repository -> 201', res.status === 201, `got ${res.status}`);
+  const privateId = res.json?.id;
+  res = await createRepo(ownerPair, { name: 'Star Public', description: '', isAllowed: true });
+  record('stars phase: create public repository -> 201', res.status === 201, `got ${res.status}`);
+  const publicId = res.json?.id;
+
+  // Guards and validation.
+  res = await star(null, privateId, { starred: true });
+  record('star unauthenticated -> 401', res.status === 401 && res.json?.error?.code === 'UNAUTHORIZED', `got ${res.status}`);
+  res = await star(ownerPair, privateId, { starred: true }, { origin: 'https://evil.example.com' });
+  record('star evil Origin -> 403', res.status === 403 && res.json?.error?.code === 'ORIGIN_NOT_ALLOWED', `got ${res.status}`);
+  res = await star(ownerPair, privateId, { starred: true }, { origin: null });
+  record('star missing Origin -> 403', res.status === 403, `got ${res.status}`);
+  res = await star(ownerPair, privateId, { starred: true }, { contentType: 'text/plain' });
+  record('star text/plain -> 415', res.status === 415, `got ${res.status}`);
+  for (const [label, id] of [['invalid', 'abc'], ['zero', '0'], ['exponent', '1e0'], ['unsafe', '9007199254740992']]) {
+    res = await star(ownerPair, id, { starred: true });
+    record(`star ${label} repository id -> 404`, res.status === 404, `got ${res.status}`);
+  }
+  res = await star(ownerPair, Number.MAX_SAFE_INTEGER, { starred: true });
+  record('star missing repository -> 404', res.status === 404, `got ${res.status}`);
+  res = await star(ownerPair, privateId, {});
+  record('star without starred -> 400 INVALID_INPUT', res.status === 400 && res.json?.error?.code === 'INVALID_INPUT', `got ${res.status}`);
+  res = await star(ownerPair, privateId, { starred: 'yes' });
+  record('star non-boolean starred -> 400 INVALID_INPUT', res.status === 400 && res.json?.error?.code === 'INVALID_INPUT', `got ${res.status}`);
+
+  // A private repository the actor cannot view is indistinguishable from absent.
+  const denied = await star(otherPair, privateId, { starred: true });
+  const missing = await star(otherPair, Number.MAX_SAFE_INTEGER, { starred: true });
+  record('star without view permission -> 404 identical to missing',
+    denied.status === 404 && missing.status === 404 && denied.text === missing.text, `got ${denied.status}`);
+
+  // Idempotent set: replaying the same desired state never toggles.
+  res = await star(ownerPair, privateId, { starred: true });
+  record('star own private repository -> 204 empty', res.status === 204 && res.text === '', `got ${res.status}`);
+  res = await star(ownerPair, privateId, { starred: true });
+  record('star replay (same state) -> 204', res.status === 204, `got ${res.status}`);
+  const concurrent = await Promise.all([
+    star(ownerPair, privateId, { starred: true }),
+    star(ownerPair, privateId, { starred: true }),
+  ]);
+  record('concurrent identical star requests -> both 204',
+    concurrent.every((r) => r.status === 204), `got ${concurrent.map((r) => r.status).join('/')}`);
+  res = await starList(ownerPair);
+  record('stars list returns the starred id once with the draft shape',
+    projectIds(res).length === 1 && projectIds(res)[0] === privateId &&
+    Object.keys(res.json?.projects?.[0] ?? {}).join(',') === 'id', `got ${JSON.stringify(res.json)}`);
+
+  res = await star(ownerPair, privateId, { starred: false });
+  record('unstar -> 204', res.status === 204, `got ${res.status}`);
+  res = await star(ownerPair, privateId, { starred: false });
+  record('unstar replay -> 204', res.status === 204, `got ${res.status}`);
+  res = await starList(ownerPair);
+  record('stars list empty after unstar', projectIds(res).length === 0, `got ${res.json?.projects?.length}`);
+
+  // Public repository: another viewer can star it, and losing view permission
+  // removes it from that viewer's list.
+  res = await star(otherPair, publicId, { starred: true });
+  record('star public repository as another user -> 204', res.status === 204, `got ${res.status}`);
+  res = await starList(otherPair);
+  record('other user list contains only the public starred repository',
+    projectIds(res).length === 1 && projectIds(res)[0] === publicId, `got ${JSON.stringify(projectIds(res))}`);
+
+  res = await setVisibility(ownerPair, publicId, false);
+  record('owner makes public repository private -> 204', res.status === 204, `got ${res.status}`);
+  res = await starList(otherPair);
+  record('star list drops a repository whose view permission was lost',
+    projectIds(res).length === 0, `got ${JSON.stringify(projectIds(res))}`);
+  res = await star(otherPair, publicId, { starred: true });
+  record('star a now-private repository without permission -> 404', res.status === 404, `got ${res.status}`);
+
+  res = await setVisibility(ownerPair, publicId, true);
+  record('owner makes repository public again -> 204', res.status === 204, `got ${res.status}`);
+  res = await starList(otherPair);
+  record('star reappears when view permission is restored',
+    projectIds(res).length === 1 && projectIds(res)[0] === publicId, `got ${JSON.stringify(projectIds(res))}`);
+
+  await stopWorker();
+
+  const rows = d1Rows(tmp, 'SELECT user_id, repository_id FROM stars ORDER BY user_id, repository_id');
+  record('DB stars: one row per user and repository (replays never duplicated)',
+    rows.length === 1 &&
+    rows[0]?.user_id === otherId && rows[0]?.repository_id === publicId, `rows=${rows.length}`);
+  const starCols = d1Rows(tmp, "SELECT name FROM pragma_table_info('stars')").map((r) => r.name).sort().join(',');
+  record('DB stars: composite key columns only', starCols === 'repository_id,user_id', `columns=${starCols}`);
+  const starPk = d1Rows(tmp, 'SELECT COUNT(*) AS n FROM pragma_table_info(\'stars\') WHERE pk > 0');
+  record('DB stars: both columns are the primary key', starPk[0]?.n === 2, `pk=${starPk[0]?.n}`);
+}
+
 // --- Access-control DB invariants (T10) -------------------------------------
 async function phaseAccessControlDb() {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-authz-'));
@@ -1297,6 +1443,7 @@ try {
   await phaseLoginLogout();
   await phaseCurrentUser();
   await phaseRepositoryCreate();
+  await phaseStars();
   await phaseAccessControlDb();
   await phaseOldSchema();
   await phaseProdOrigin();
