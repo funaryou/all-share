@@ -1,6 +1,6 @@
 import { resolveRepositoryAccess, type AccessTarget, type PermissionRow } from './authz'
 
-type Directory = { id: number; name: string; updatedAt: string }
+type Directory = { id: number; name: string; updatedAt: string; hasChildren: boolean }
 
 // The caller loads view permissions for this repository, nearest parent first.
 export async function visibleChildDirectories(
@@ -37,14 +37,17 @@ export async function visibleChildDirectories(
   const batchSize = 101
   for (;;) {
     const { results } = await db.prepare(
-      'SELECT id, name, updated_at AS updatedAt FROM directories ' +
+      // shortcut: all descendants inherit repository access, filter this EXISTS when T20 adds overrides.
+      'SELECT id, name, updated_at AS updatedAt, EXISTS (' +
+      'SELECT 1 FROM directories child WHERE child.repository_id = d.repository_id AND child.parent_id = d.id' +
+      ') AS hasChildren FROM directories d ' +
       'WHERE repository_id = ? AND parent_id = ? AND (name, id) > (?, ?) ' +
       'ORDER BY name, id LIMIT ?',
-    ).bind(repositoryId, parentId, after.name, after.id, batchSize).all<Directory>()
+    ).bind(repositoryId, parentId, after.name, after.id, batchSize).all<Omit<Directory, 'hasChildren'> & { hasChildren: number }>()
     for (const row of results) {
       if (!visible(row.id)) continue
       if (directories.length === limit) return { directories, nextCursor: String(directories[limit - 1].id) }
-      directories.push(row)
+      directories.push({ ...row, hasChildren: row.hasChildren === 1 })
     }
     if (results.length < batchSize) return { directories, nextCursor: null }
     after = results[results.length - 1]
