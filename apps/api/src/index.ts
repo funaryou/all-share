@@ -625,6 +625,18 @@ async function currentUser(c: Ctx): Promise<Response> {
 app.get('/api/auth/me', currentUser)
 app.get('/api/auth/me/', currentUser)
 
+app.get('/api/repositories', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const actorId = await authenticatedUserId(c)
+  if (actorId === null) return error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+
+  const { results } = await c.env.DB.prepare(
+    "SELECT id, name, COALESCE(description, '') AS description, updated_at AS updatedAt " +
+    'FROM repositories WHERE owner_id = ? ORDER BY updated_at DESC, id DESC',
+  ).bind(actorId).all()
+  return c.json({ repositories: results })
+})
+
 // --- Repository creation (T09) ----------------------------------------------
 
 const REPOSITORY_NAME_MAX_CHARS = 100
