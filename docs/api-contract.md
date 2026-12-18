@@ -54,6 +54,14 @@ API 草案に反映したパスと型の修正です。
 - 現在ユーザーのセッション更新: 同一リクエスト時刻に `UPDATE sessions SET last_used_at = max(last_used_at, ?) WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ? AND last_used_at > ? RETURNING user_id` を1文で実行し、期限判定と更新を一体化します（T05 の `last_used_at` / `expires_at` は ISO UTC 文字列）。絶対期限はログインから8時間、無操作は30分で、`>` の境界を含む期限切れではセッションを復活させません。`max()` により、同時実行で古い時刻を持つリクエストが新しい `last_used_at` を戻すこともありません。期限切れ行の `revoked_at` は変更しません。
 - 登録・ログイン応答の `name`、`icon` と現在ユーザー応答の `userName`、`iconUrl`、`userProfile` は表記が異なります。T06 は草案の表記をそのまま採用し、既存の `name` を `userName` に、`icon: ''` を `iconUrl: ''` に対応付け、`userProfile` を空文字列としています。API 全体での表記統一は未確定です。
 
+## プロフィール取得・本人更新（T41a 実装済み）
+
+- `GET /api/users/{userId}` は認証不要で、`id`、`userName`、`iconUrl`、`userProfile` を返します。メールアドレスや認証情報は返しません。ID 不正・対象なしは `404 NOT_FOUND`、応答は `Cache-Control: no-store` です。
+- `PATCH /api/users/me` は認証必須で、`Origin` 完全一致、`Content-Type: application/json`、本文 8192 バイト以下を登録・ログインと同じく適用します。本文は操作者を指定せず、セッションの本人だけを更新します（他人の ID を本文に入れても無視されます）。
+- 要求は `userName`（トリム後 1〜64 文字、制御文字不可）と `userProfile`（トリム後 500 文字以下、空文字列で消去）のうち1項目以上です。未対応の `iconFileId` は誤った成功を返さないため `400 INVALID_INPUT` です（T26 で対応）。
+- 成功は本文なしの `204`、未認証は `401 UNAUTHORIZED`、入力不正は `400 INVALID_INPUT` です。更新後の値は `GET /api/auth/me` と `GET /api/users/{userId}` に反映されます。
+- プロフィールの公開範囲はユーザー単位の非公開設定がなく、検索 API も未認証でプロフィールを返すため、取得は公開情報のみの認証不要としています。アイコンは T26 のファイル基盤まで空文字列です。
+
 ## リポジトリ作成（T09 実装済み）
 
 - 実装パスは `POST /api/repositories` です。認証は既存のセッション Cookie 必須で、actor はセッションから取得します（本文の利用者 ID は受け取りません）。`Origin` は登録・ログインと同じ完全一致、`Content-Type: application/json` 必須、本文 8192 バイト以下、`Idempotency-Key` は UUID 必須です。
