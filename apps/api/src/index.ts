@@ -737,6 +737,21 @@ function replayRepositoryCreate(
   return repositoryCreateResponse(c, row)
 }
 
+function repositoryFields(c: Ctx, { name, description, isAllowed }: Record<string, unknown>) {
+  if (name !== undefined && (typeof name !== 'string' || !name.trim() ||
+      charLength(name.trim()) > REPOSITORY_NAME_MAX_CHARS || CONTROL_CHARS_RE.test(name.trim()))) {
+    return { error: error(c, 400, 'INVALID_INPUT', `name must be 1-${REPOSITORY_NAME_MAX_CHARS} characters`) }
+  }
+  if (description !== undefined && (typeof description !== 'string' ||
+      charLength(description.trim()) > REPOSITORY_DESCRIPTION_MAX_CHARS)) {
+    return { error: error(c, 400, 'INVALID_INPUT', `description must be ${REPOSITORY_DESCRIPTION_MAX_CHARS} characters or fewer`) }
+  }
+  if (isAllowed !== undefined && isAllowed !== null && typeof isAllowed !== 'boolean') {
+    return { error: error(c, 400, 'INVALID_INPUT', 'isAllowed must be a boolean or null') }
+  }
+  return { name: name?.trim(), description: description?.trim(), isAllowed }
+}
+
 app.post('/api/repositories', async (c) => {
   if (!isAllowedOrigin(c)) {
     return error(c, 403, 'ORIGIN_NOT_ALLOWED', 'Origin is not allowed')
@@ -761,27 +776,11 @@ app.post('/api/repositories', async (c) => {
 
     const parsed = await readJsonObject(c)
     if ('error' in parsed) return parsed.error
-    const { name, description, isAllowed } = parsed.body
-    if (typeof name !== 'string') {
-      return error(c, 400, 'INVALID_INPUT', 'name must be a string')
-    }
-    const repoName = name.trim()
-    if (charLength(repoName) < 1 || charLength(repoName) > REPOSITORY_NAME_MAX_CHARS || CONTROL_CHARS_RE.test(repoName)) {
-      return error(c, 400, 'INVALID_INPUT', `name must be 1-${REPOSITORY_NAME_MAX_CHARS} characters`)
-    }
-    if (description !== undefined && typeof description !== 'string') {
-      return error(c, 400, 'INVALID_INPUT', 'description must be a string')
-    }
-    const repoDescription = (description ?? '').trim()
-    if (charLength(repoDescription) > REPOSITORY_DESCRIPTION_MAX_CHARS) {
-      return error(c, 400, 'INVALID_INPUT', `description must be ${REPOSITORY_DESCRIPTION_MAX_CHARS} characters or fewer`)
-    }
-    if (isAllowed !== undefined && isAllowed !== null && typeof isAllowed !== 'boolean') {
-      return error(c, 400, 'INVALID_INPUT', 'isAllowed must be a boolean or null')
-    }
-    // Unspecified and null both mean private. Public is stored only as the
-    // default role's view permission, never as a separate repository flag.
-    const isPublic = isAllowed === true
+    const fields = repositoryFields(c, parsed.body)
+    if ('error' in fields) return fields.error
+    if (fields.name === undefined) return error(c, 400, 'INVALID_INPUT', 'name is required')
+    const { name: repoName, description: repoDescription = '' } = fields
+    const isPublic = fields.isAllowed === true
 
     const db = c.env.DB
     const existing = await findRepositoryCreateRequest(db, actorId, idempotencyKey)
@@ -848,6 +847,50 @@ app.post('/api/repositories', async (c) => {
     return repositoryCreateResponse(c, created)
   } catch {
     return error(c, 500, 'INTERNAL_ERROR', 'Repository creation failed')
+  }
+})
+
+app.patch('/api/repositories/:repositoryId', async (c) => {
+  if (!isAllowedOrigin(c)) return error(c, 403, 'ORIGIN_NOT_ALLOWED', 'Origin is not allowed')
+  if (c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    return error(c, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json')
+  }
+  const actorId = await authenticatedUserId(c)
+  if (actorId === null) return error(c, 401, 'UNAUTHORIZED', 'Authentication required')
+  const raw = c.req.param('repositoryId')
+  const id = Number(raw)
+  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(id)) return c.notFound()
+
+  const parsed = await readJsonObject(c)
+  if ('error' in parsed) return parsed.error
+  const fields = repositoryFields(c, parsed.body)
+  if ('error' in fields) return fields.error
+  const { name, description, isAllowed } = fields
+  if (name === undefined && description === undefined && isAllowed === undefined) {
+    return error(c, 400, 'INVALID_INPUT', 'At least one setting is required')
+  }
+
+  const db = c.env.DB
+  // Both writes check ownership in the same transaction, including after a transfer.
+  const statements = [db.prepare(`
+    UPDATE repositories SET name = COALESCE(?, name), description = COALESCE(?, description),
+      updated_at = ? WHERE id = ? AND owner_id = ?
+  `).bind(name ?? null, description ?? null, new Date().toISOString(), id, actorId)]
+  if (isAllowed !== undefined) {
+    statements.push(db.prepare(`
+      INSERT INTO role_permissions (role_id, permission_id, is_allowed)
+      SELECT (SELECT id FROM roles WHERE repository_id = r.id AND name = 'default'),
+             (SELECT id FROM permissions WHERE key = 'view'), ?
+      FROM repositories r WHERE r.id = ? AND r.owner_id = ?
+      ON CONFLICT(role_id, permission_id) DO UPDATE SET is_allowed = excluded.is_allowed
+    `).bind(isAllowed === true ? 1 : 0, id, actorId))
+  }
+  try {
+    const [updated] = await db.batch(statements)
+    if (!updated.meta.changes) return c.notFound()
+    return c.body(null, 204)
+  } catch {
+    return error(c, 500, 'INTERNAL_ERROR', 'Repository update failed')
   }
 })
 

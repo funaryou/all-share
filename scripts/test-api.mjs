@@ -900,6 +900,54 @@ async function phaseProdOrigin() {
     prodSessions[0]?.revoked_at != null);
 }
 
+async function checkRepositorySettings(tmp, id, owner, other) {
+  const sql = (command) => runWrangler(['d1', 'execute', 'allshare-db', '--local', '--persist-to', tmp, '--command', command]);
+  const state = () => d1Rows(tmp, `
+    SELECT r.name, r.description, rp.is_allowed AS visible FROM repositories r
+    JOIN roles role ON role.repository_id = r.id AND role.name = 'default'
+    JOIN role_permissions rp ON rp.role_id = role.id
+    JOIN permissions p ON p.id = rp.permission_id AND p.key = 'view' WHERE r.id = ${id}
+  `)[0];
+  sql(`CREATE TRIGGER fail_public BEFORE UPDATE ON role_permissions WHEN NEW.is_allowed = 1
+    BEGIN SELECT RAISE(ABORT, 'forced'); END`);
+  let base = await startWorker(tmp);
+  const patch = (body, cookie = owner, repoId = id, origin = ORIGIN_LOCAL) => request(base, {
+    method: 'PATCH', path: `/api/repositories/${repoId}`,
+    headers: { Origin: origin, 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
+    body: JSON.stringify(body),
+  });
+  const change = { name: 'Blocked', isAllowed: true };
+  record('settings require authentication', (await patch(change, null)).status === 401);
+  record('settings reject foreign origin', (await patch(change, owner, id, 'https://example.com')).status === 403);
+  const forbidden = await patch(change, other);
+  const missing = await patch(change, owner, Number.MAX_SAFE_INTEGER);
+  record('settings hide ownership and absence', forbidden.status === 404 && missing.status === 404 &&
+    forbidden.text === missing.text);
+  for (const invalid of [{}, { name: ' ' }, { name: null }, { description: 'd'.repeat(501) }, { isAllowed: 1 }]) {
+    record('settings reject invalid fields', (await patch(invalid)).status === 400);
+  }
+  record('settings report permission write failure', (await patch(change)).status === 500);
+  await stopWorker();
+  const before = state();
+  record('settings failed writes leave original data', before.name === 'Private Repo' && before.visible === 0);
+
+  sql('DROP TRIGGER fail_public');
+  base = await startWorker(tmp);
+  const saved = await patch({ name: ' Renamed ', isAllowed: true });
+  record('settings return empty 204', saved.status === 204 && saved.text === '');
+  record('settings allow clearing description', (await patch({ description: '' })).status === 204);
+  await stopWorker();
+  const visible = state();
+  record('settings preserve omitted name and visibility', visible.name === 'Renamed' &&
+    visible.description === '' && visible.visible === 1);
+
+  base = await startWorker(tmp);
+  record('settings accept null visibility', (await patch({ isAllowed: null })).status === 204);
+  await stopWorker();
+  const hidden = state();
+  record('settings null makes private and preserves name', hidden.visible === 0 && hidden.name === 'Renamed');
+}
+
 // --- Repository creation (T09) ----------------------------------------------
 async function phaseRepositoryCreate() {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'allshare-repo-'));
@@ -1169,6 +1217,8 @@ async function phaseRepositoryCreate() {
       const cols = roleUniqueCols.filter((r) => r.index_name === idx).map((r) => r.column_name);
       return cols.length === 2 && cols.includes('repository_id') && cols.includes('priority');
     }));
+
+  await checkRepositorySettings(tmp, repoA.id, ownerPair, otherPair);
 
   // Mid-batch failure: the whole D1 batch must roll back, not leave rows.
   const countsBefore = {

@@ -63,6 +63,12 @@ API 草案に反映したパスと型の修正です。
 - エラーは共通形式で、`400 INVALID_IDEMPOTENCY_KEY`、`400 INVALID_INPUT`、`401 UNAUTHORIZED`、`403 ORIGIN_NOT_ALLOWED`、`409 IDEMPOTENCY_KEY_REUSED`、`413 PAYLOAD_TOO_LARGE`、`415 UNSUPPORTED_MEDIA_TYPE`、`500 INTERNAL_ERROR` です。
 - スキーマ制約: `roles` は同一リポジトリ内で `priority` と `name` が一意、`directories` はリポジトリ内のルート（`parent_id IS NULL`）が一意で、複合外部キーにより親も同一リポジトリに限定されます。`member_roles` はトリガで member と role の同一リポジトリを強制します。
 
+## リポジトリ設定変更（T11c 実装済み）
+
+- `PATCH /api/repositories/{repositoryId}` は所有者のみ利用できます。登録と同様の Origin、JSON、本文サイズ制限を適用します。未認証は `401`、所有者以外・ID不正・対象なしは `404` です。
+- `name`、`description`、`isAllowed` のうち1項目以上を指定します。検証・トリムは作成と同じで、入力不正は `400` です。省略した項目を維持し、空文字列で説明を消去できます。
+- `isAllowed` は true で公開、false または null で非公開です。default の view と本体の更新をまとめて確定します。成功時は本文なしの `204` です。
+
 ## 権限判定（T10 実装済み）
 
 - 中核は `apps/api/src/authz.ts` の純粋関数です。DB からの行取得は呼び出し側が行い、T11 以降の取得・設定 API が利用します。
